@@ -1,0 +1,102 @@
+"""Central configuration, swappable model IDs, style wrappers, and cost guardrails."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env")
+
+ASSETS_DIR = ROOT_DIR / "assets"
+ANCHORS_DIR = ASSETS_DIR / "anchors"
+SFX_DIR = ASSETS_DIR / "sfx"
+RUNS_DIR = ROOT_DIR / "runs"
+
+STYLE_WRAPPERS = {
+    "semi_realistic_cgi": (
+        "stylized semi-realistic 3D CGI render, soft studio lighting, clean materials, "
+        "high-detail 3D explainer animation; NO motion blur, NO text, NO extra limbs"
+    ),
+    "matte_clay": (
+        "matte 3D clay Blender Cycles render, clean mannequin proportions, soft studio lighting, "
+        "smooth solid colors; NO photorealistic skin, NO motion blur, NO text, NO extra limbs"
+    ),
+}
+
+
+@dataclass(frozen=True)
+class Settings:
+    # API Keys
+    gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", ""))
+    fal_key: str = field(default_factory=lambda: os.getenv("FAL_KEY", ""))
+    elevenlabs_api_key: str = field(default_factory=lambda: os.getenv("ELEVENLABS_API_KEY", ""))
+
+    # Swappable Model IDs
+    gemini_flash_model: str = field(
+        default_factory=lambda: os.getenv("GEMINI_FLASH_MODEL", "gemini-3.8-flash")
+    )
+    flux_image_model: str = field(
+        default_factory=lambda: os.getenv("FLUX_IMAGE_MODEL", "blackforestlabs/flux-3/text-to-image")
+    )
+    gemini_image_edit_model: str = field(
+        default_factory=lambda: os.getenv("GEMINI_IMAGE_EDIT_MODEL", "fal-ai/gemini-25-flash-image/edit")
+    )
+    wan_video_model: str = field(
+        default_factory=lambda: os.getenv("WAN_VIDEO_MODEL", "fal-ai/wan/v2.7/image-to-video")
+    )
+    kling_video_model: str = field(
+        default_factory=lambda: os.getenv("KLING_VIDEO_MODEL", "fal-ai/kling-video/v2.6/pro/image-to-video")
+    )
+    elevenlabs_model: str = field(
+        default_factory=lambda: os.getenv("ELEVENLABS_MODEL", "eleven_flash_v2_5")
+    )
+    elevenlabs_voice_id: str = field(
+        default_factory=lambda: os.getenv("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
+    )
+
+    # Style Settings
+    style_mode: str = field(default_factory=lambda: os.getenv("STYLE_MODE", "semi_realistic_cgi"))
+
+    # Cost & Retry Guardrails
+    max_image_retries: int = 2
+    max_video_retries: int = 1
+    max_run_cost_usd: float = field(
+        default_factory=lambda: float(os.getenv("MAX_RUN_COST_USD", "4.50"))
+    )
+
+    # Unit Cost Table (USD)
+    cost_flux_1k: float = 0.048
+    cost_gemini_edit: float = 0.0398
+    cost_wan_720p_per_sec: float = 0.10
+    cost_wan_1080p_per_sec: float = 0.15
+    cost_kling_silent_per_sec: float = 0.07
+    cost_elevenlabs_per_1k_chars: float = 0.04
+    cost_gemini_flash_estimate_per_call: float = 0.002
+
+    # Output Specs
+    target_width: int = 1080
+    target_height: int = 1920
+    target_fps: int = 30
+
+    # Timeouts (seconds)
+    submit_timeout_sec: int = 30
+    poll_interval_sec: int = 5
+    poll_max_wait_sec: int = 600
+
+    @property
+    def style_wrapper(self) -> str:
+        return STYLE_WRAPPERS.get(self.style_mode, STYLE_WRAPPERS["semi_realistic_cgi"])
+
+    def validate_keys(self, *, require_fal: bool = True) -> list[str]:
+        missing = []
+        if not self.gemini_api_key:
+            missing.append("GEMINI_API_KEY")
+        if require_fal and not self.fal_key:
+            missing.append("FAL_KEY")
+        if not self.elevenlabs_api_key:
+            missing.append("ELEVENLABS_API_KEY")
+        return missing
