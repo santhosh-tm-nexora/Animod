@@ -92,10 +92,18 @@ def generate_audio_and_finalize_beats(
     words_path = run_dir / "word_timings.json"
 
     if final_plan_path.exists() and audio_path.exists():
-        return json.loads(final_plan_path.read_text(encoding="utf-8"))
+        saved = json.loads(final_plan_path.read_text(encoding="utf-8"))
+        target_sec = float(saved.get("target_duration_sec", 60.0))
+        if saved.get("phase") != "phase0_micro_test" and saved.get("total_audio_sec", 0) > target_sec + 5.0:
+            raise ValueError(f"Saved narration exceeds {target_sec:.0f} seconds. Revise the draft before visuals.")
+        return saved
 
     units = _flatten_spoken_segments(draft_plan)
     full_script = " ".join(u["narration"].strip() for u in units)
+    target_sec = float(draft_plan.get("target_duration_sec", 60.0))
+    max_words = 185 if target_sec >= 55.0 else 70
+    if draft_plan.get("phase") != "phase0_micro_test" and len(_tokenize(full_script)) > max_words:
+        raise ValueError(f"Narration exceeds {max_words} words. Shorten the draft before TTS or visuals.")
     char_count = len(full_script)
     est_usd = max((char_count / 1000.0) * settings.cost_elevenlabs_per_1k_chars, 0.005)
 
@@ -184,6 +192,11 @@ def generate_audio_and_finalize_beats(
         "total_audio_sec": round(word_timings[-1].end_sec, 3) if word_timings else 0.0,
         "beats": final_beats,
     }
+    if draft_plan.get("phase") != "phase0_micro_test" and final_plan["total_audio_sec"] > 30.0:
+        print(
+            f"WARNING: Recorded narration lasts {final_plan['total_audio_sec']:.1f}s "
+            "(above 30.0s target); continuing anyway."
+        )
     final_plan_path.write_text(json.dumps(final_plan, indent=2), encoding="utf-8")
     return final_plan
 
@@ -240,6 +253,7 @@ def _apply_stage4_timing_and_merge(
             and timed_beats[i + 1]["movement_class"] == "CHARACTER_ACTION"
             and not timed_beats[i + 1].get("sub_beats")
             and curr.get("scene_id") == timed_beats[i + 1].get("scene_id")
+            and curr.get("continuity_id") == timed_beats[i + 1].get("continuity_id")
             and curr.get("camera_setup") == timed_beats[i + 1].get("camera_setup")
             and (timed_beats[i + 1]["end_sec"] - curr["start_sec"]) <= 5.2
         ):

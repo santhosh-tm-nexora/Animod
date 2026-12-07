@@ -45,11 +45,14 @@ class Settings:
     gemini_image_edit_model: str = field(
         default_factory=lambda: os.getenv("GEMINI_IMAGE_EDIT_MODEL", "fal-ai/gemini-25-flash-image/edit")
     )
-    wan_video_model: str = field(
-        default_factory=lambda: os.getenv("WAN_VIDEO_MODEL", "fal-ai/wan/v2.7/image-to-video")
+    h3_max_video_model: str = field(
+        default_factory=lambda: os.getenv("H3_MAX_VIDEO_MODEL", "minimax/h3-max/camera-controls")
     )
     kling_video_model: str = field(
         default_factory=lambda: os.getenv("KLING_VIDEO_MODEL", "fal-ai/kling-video/v2.6/pro/image-to-video")
+    )
+    ltx_video_model: str = field(
+        default_factory=lambda: os.getenv("LTX_VIDEO_MODEL", "fal-ai/ltx-2.3-22b/image-to-video")
     )
     elevenlabs_model: str = field(
         default_factory=lambda: os.getenv("ELEVENLABS_MODEL", "eleven_flash_v2_5")
@@ -65,14 +68,14 @@ class Settings:
     max_image_retries: int = 2
     max_video_retries: int = 1
     max_run_cost_usd: float = field(
-        default_factory=lambda: float(os.getenv("MAX_RUN_COST_USD", "4.50"))
+        default_factory=lambda: float(os.getenv("MAX_RUN_COST_USD", "7.50"))
     )
 
     # Unit Cost Table (USD)
     cost_flux_1k: float = 0.048
     cost_gemini_edit: float = 0.0398
-    cost_wan_720p_per_sec: float = 0.10
-    cost_wan_1080p_per_sec: float = 0.15
+    cost_h3_max_5s: float = 0.40
+    cost_ltx_5s: float = 0.18
     cost_kling_silent_per_sec: float = 0.07
     cost_elevenlabs_per_1k_chars: float = 0.04
     cost_gemini_flash_estimate_per_call: float = 0.002

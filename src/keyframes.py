@@ -31,24 +31,30 @@ def generate_and_qa_keyframes(
     kf_dir = run_dir / "keyframes"
     kf_dir.mkdir(parents=True, exist_ok=True)
 
-    anchor_cache: dict[str, Path] = {}
+    anchor_cache: dict[tuple[str, str], Path] = {}
 
     for beat in plan["beats"]:
         bid = beat["id"]
         scene_id = beat.get("scene_id", f"scene_{bid}")
+        identity = beat.get("continuity_id")
+        anchor_key = ("identity", identity) if identity else ("scene", scene_id)
         start_path = kf_dir / f"beat_{bid}_start.png"
         end_path = kf_dir / f"beat_{bid}_end.png"
 
         # 1. Start frame: reuse local anchor sheet or prior scene anchor via Gemini Edit, else FLUX 3
+        cached_anchor = anchor_cache.get(anchor_key) or _find_anchor_sheet(scene_id)
         if not start_path.exists():
-            cached_anchor = anchor_cache.get(scene_id) or _find_anchor_sheet(scene_id)
             if cached_anchor is not None:
                 res = fal.run_job(
                     step_key=f"beat_{bid}_start_edit",
                     stage="Stage 6: Continuity Start Frame (Gemini Edit)",
                     model_id=settings.gemini_image_edit_model,
                     payload={
-                        "prompt": beat["start_prompt"],
+                        "prompt": (
+                            "Preserve the reference subject's identity, proportions, clothing "
+                            "and recurring props while applying the requested shot and setting. "
+                            + beat["start_prompt"]
+                        ),
                         "image_urls": [file_to_data_uri(cached_anchor)],
                         "aspect_ratio": "9:16",
                         "num_images": 1,
@@ -71,7 +77,7 @@ def generate_and_qa_keyframes(
                     billed_units="1 image (1k)",
                 )
                 download_file(res["images"][0]["url"], start_path)
-                anchor_cache[scene_id] = start_path
+        anchor_cache.setdefault(anchor_key, cached_anchor or start_path)
 
         beat["start_frame_path"] = str(start_path)
 

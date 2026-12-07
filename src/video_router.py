@@ -13,6 +13,74 @@ from PIL import Image
 from src.config import Settings
 from src.fal_queue import FalQueueClient, download_file, file_to_data_uri
 from src.gemini_client import GeminiFlashClient
+from src.ledger import hash_payload
+
+
+_H3_PRESETS: dict[str, list[dict[str, float]]] = {
+    "orbit_right": [
+        {"time": 0.0, "azimuth": 0.0, "elevation": 5.0, "distance": 1.0},
+        {"time": 1.0, "azimuth": 90.0, "elevation": 10.0, "distance": 0.95},
+    ],
+    "orbit_left": [
+        {"time": 0.0, "azimuth": 0.0, "elevation": 5.0, "distance": 1.0},
+        {"time": 1.0, "azimuth": -90.0, "elevation": 10.0, "distance": 0.95},
+    ],
+    "rise_reveal": [
+        {"time": 0.0, "azimuth": 0.0, "elevation": -10.0, "distance": 1.1},
+        {"time": 1.0, "azimuth": 25.0, "elevation": 25.0, "distance": 0.85},
+    ],
+    "slide_right": [
+        {"time": 0.0, "azimuth": -25.0, "elevation": 0.0, "distance": 1.0},
+        {"time": 1.0, "azimuth": 25.0, "elevation": 0.0, "distance": 1.0},
+    ],
+    "dolly_in": [
+        {"time": 0.0, "azimuth": 0.0, "elevation": 5.0, "distance": 1.15},
+        {"time": 1.0, "azimuth": 0.0, "elevation": 5.0, "distance": 0.75},
+    ],
+}
+
+
+def _h3_camera_trajectory(beat: dict[str, Any]) -> list[dict[str, float]]:
+    preset = (beat.get("camera_preset") or "").strip().lower()
+    if preset in _H3_PRESETS:
+        return _H3_PRESETS[preset]
+    state = (beat.get("camera_state") or "").lower()
+    if "left" in state:
+        return _H3_PRESETS["orbit_left"]
+    if "rise" in state or "reveal" in state or "tilt" in state:
+        return _H3_PRESETS["rise_reveal"]
+    if "slide" in state or "pan" in state:
+        return _H3_PRESETS["slide_right"]
+    if "dolly" in state or "zoom" in state or "push" in state:
+        return _H3_PRESETS["dolly_in"]
+    return _H3_PRESETS["orbit_right"]
+
+
+def dry_run_video_routes(plan: dict[str, Any], settings: Settings) -> dict[str, Any]:
+    """Print each shot's route, billed settings, and estimated cost (with retries) without API calls."""
+    base_total = 0.0
+    max_total = 0.0
+    rows: list[dict[str, Any]] = []
+    print("\n=== DRY-RUN ROUTE & COST PREVIEW ===")
+    for beat in plan.get("beats", []):
+        bid = beat["id"]
+        mclass = beat.get("movement_class", "STATIC_25D")
+        if mclass == "STATIC_25D":
+            route, billed, cost = "local_25d", "0s (local FFmpeg)", 0.0
+        elif mclass == "CAMERA_CUTAWAY":
+            route, billed, cost = settings.h3_max_video_model, "5s @ 768P", settings.cost_h3_max_5s
+        elif mclass == "CHARACTER_ACTION":
+            dur = 10 if float(beat.get("duration_sec", 4.0)) > 5.5 else 5
+            route, billed, cost = settings.kling_video_model, f"{dur}s silent", dur * settings.cost_kling_silent_per_sec
+        else:
+            route, billed, cost = settings.ltx_video_model, "5s @ LTX", settings.cost_ltx_5s
+        worst = cost * (1 + settings.max_video_retries)
+        base_total += cost
+        max_total += worst
+        rows.append({"id": bid, "class": mclass, "route": route, "billed": billed, "est_usd": cost, "max_usd": worst})
+        print(f"Beat {bid:2d} | {mclass:16s} | {route:42s} | {billed:15s} | est=${cost:.2f} (max=${worst:.2f})")
+    print(f"VIDEO TOTAL: est=${base_total:.2f} | worst-case w/ retries=${max_total:.2f}\n")
+    return {"base_total_usd": round(base_total, 2), "max_total_usd": round(max_total, 2), "rows": rows}
 
 
 def probe_video(video_path: Path) -> dict[str, Any]:
@@ -102,7 +170,7 @@ def route_and_generate_videos(
     gemini: GeminiFlashClient,
     run_dir: Path,
 ) -> dict[str, Any]:
-    """Generate Wan 2.7 / Kling 2.6 Pro clips, probe dimensions, and run 5-frame initial QA."""
+    """Generate H3 Max / Kling 2.6 Pro / LTX-2.3 clips, probe dimensions, and run 5-frame initial QA."""
     clips_dir = run_dir / "clips"
     qa_dir = run_dir / "qa_strips"
     clips_dir.mkdir(parents=True, exist_ok=True)
@@ -111,38 +179,42 @@ def route_and_generate_videos(
     for beat in plan["beats"]:
         bid = beat["id"]
         mclass = beat["movement_class"]
+        if beat.get("raw_video_path") and Path(beat["raw_video_path"]).exists():
+            beat["video_status"] = "LOCAL_VIDEO_OVERRIDE"
+            beat["billed_video_sec"] = 0.0
+            continue
         if mclass == "STATIC_25D":
             beat["video_status"] = "LOCAL_25D_PLANNED"
             beat["billed_video_sec"] = 0.0
             continue
 
         start_path = Path(beat["start_frame_path"])
-        end_path = Path(beat["end_frame_path"]) if beat.get("end_frame_path") else None
 
         passed = False
         for attempt in range(settings.max_video_retries + 1):
-            clip_path = clips_dir / f"beat_{bid}_try{attempt}.mp4"
             if mclass == "CAMERA_CUTAWAY":
-                req_dur = max(2, min(15, math.ceil(beat["duration_sec"])))
-                est_usd = req_dur * settings.cost_wan_720p_per_sec
+                req_dur = 5
+                est_usd = settings.cost_h3_max_5s
+                model_id = settings.h3_max_video_model
                 payload: dict[str, Any] = {
                     "prompt": f"{beat.get('verb', '')}, {beat.get('camera_state', '')}. {settings.style_wrapper}",
                     "image_url": file_to_data_uri(start_path),
                     "duration": req_dur,
-                    "resolution": "720P",
+                    "resolution": "768P",
+                    "camera_trajectory": _h3_camera_trajectory(beat),
+                    "prompt_expansion_mode": "disabled",
                 }
-                if end_path and end_path.exists():
-                    payload["end_image_url"] = file_to_data_uri(end_path)
-
+                req_hash = hash_payload({"model": model_id, "payload": payload})[:8]
+                clip_path = clips_dir / f"beat_{bid}_h3max_{req_hash}_try{attempt}.mp4"
                 if not clip_path.exists():
                     res = fal.run_job(
-                        step_key=f"beat_{bid}_wan_try{attempt}",
-                        stage="Stage 8: Wan 2.7 720p FLF2V",
-                        model_id=settings.wan_video_model,
+                        step_key=f"beat_{bid}_h3max_{req_hash}_try{attempt}",
+                        stage="Stage 8: H3 Max Camera Controls (768P)",
+                        model_id=model_id,
                         payload=payload,
                         estimated_usd=est_usd,
                         billed_seconds=float(req_dur),
-                        billed_units=f"{req_dur}s @ 720P",
+                        billed_units=f"{req_dur}s @ 768P",
                     )
                     download_file(res["video"]["url"], clip_path)
                 beat["billed_video_sec"] = beat.get("billed_video_sec", 0.0) + req_dur
@@ -152,21 +224,48 @@ def route_and_generate_videos(
                 req_dur_str = "10" if beat["duration_sec"] > 5.5 else "5"
                 req_dur = int(req_dur_str)
                 est_usd = req_dur * settings.cost_kling_silent_per_sec
+                model_id = settings.kling_video_model
                 payload = {
                     "prompt": _build_kling_prompt(beat, settings.style_wrapper),
-                    "image_url": file_to_data_uri(start_path),
+                    "start_image_url": file_to_data_uri(start_path),
                     "duration": req_dur_str,
                     "generate_audio": False,
                 }
+                req_hash = hash_payload({"model": model_id, "payload": payload})[:8]
+                clip_path = clips_dir / f"beat_{bid}_kling_{req_hash}_try{attempt}.mp4"
                 if not clip_path.exists():
                     res = fal.run_job(
-                        step_key=f"beat_{bid}_kling_try{attempt}",
+                        step_key=f"beat_{bid}_kling_{req_hash}_try{attempt}",
                         stage="Stage 8: Kling 2.6 Pro (generate_audio=false)",
-                        model_id=settings.kling_video_model,
+                        model_id=model_id,
                         payload=payload,
                         estimated_usd=est_usd,
                         billed_seconds=float(req_dur),
                         billed_units=f"{req_dur}s silent",
+                    )
+                    download_file(res["video"]["url"], clip_path)
+                beat["billed_video_sec"] = beat.get("billed_video_sec", 0.0) + req_dur
+
+            else:
+                # SECONDARY_MOTION -> LTX-2.3 22B for real motion in every frame.
+                req_dur = 5
+                est_usd = settings.cost_ltx_5s
+                model_id = settings.ltx_video_model
+                payload = {
+                    "prompt": f"Smooth subtle 3D camera motion: {beat.get('camera_state', '')}. {settings.style_wrapper}",
+                    "image_url": file_to_data_uri(start_path),
+                }
+                req_hash = hash_payload({"model": model_id, "payload": payload})[:8]
+                clip_path = clips_dir / f"beat_{bid}_ltx_{req_hash}_try{attempt}.mp4"
+                if not clip_path.exists():
+                    res = fal.run_job(
+                        step_key=f"beat_{bid}_ltx_{req_hash}_try{attempt}",
+                        stage="Stage 8: LTX-2.3 22B Secondary Motion",
+                        model_id=model_id,
+                        payload=payload,
+                        estimated_usd=est_usd,
+                        billed_seconds=float(req_dur),
+                        billed_units=f"{req_dur}s @ LTX",
                     )
                     download_file(res["video"]["url"], clip_path)
                 beat["billed_video_sec"] = beat.get("billed_video_sec", 0.0) + req_dur

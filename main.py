@@ -12,12 +12,13 @@ from pathlib import Path
 from src.audio import generate_audio_and_finalize_beats
 from src.config import RUNS_DIR, Settings
 from src.fal_queue import FalQueueClient
+from src.free_visuals import prepare_free_visuals
 from src.gemini_client import GeminiFlashClient
 from src.keyframes import generate_and_qa_keyframes
 from src.ledger import CostLedger
 from src.planner import generate_draft_plan
 from src.renderer import render_final_short
-from src.video_router import route_and_generate_videos
+from src.video_router import dry_run_video_routes, route_and_generate_videos
 
 
 def _new_run_id(prefix: str) -> str:
@@ -67,9 +68,13 @@ def _generate_placeholder_keyframes(plan: dict, settings: Settings, run_dir: Pat
     return plan
 
 
-def _execute_pipeline(*, topic: str, run_id: str, phase0: bool, skip_fal: bool = False) -> None:
+def _execute_pipeline(
+    *, topic: str, run_id: str, phase0: bool, skip_fal: bool = False, free_visuals: bool = False,
+    review_script: bool = False, plan_only: bool = False, dry_run: bool = False, duration: int = 30,
+) -> None:
     settings = Settings()
-    missing = settings.validate_keys(require_fal=not skip_fal)
+    use_fal = not (skip_fal or free_visuals or plan_only or dry_run)
+    missing = settings.validate_keys(require_fal=use_fal)
     if missing:
         print(f"ERROR: Missing required API keys in .env: {', '.join(missing)}", file=sys.stderr)
         sys.exit(1)
@@ -78,7 +83,7 @@ def _execute_pipeline(*, topic: str, run_id: str, phase0: bool, skip_fal: bool =
     ledger = CostLedger(run_dir, max_run_cost_usd=settings.max_run_cost_usd)
     gemini = GeminiFlashClient(settings, ledger)
 
-    if not skip_fal:
+    if use_fal:
         fal = FalQueueClient(settings, ledger)
         # Resume any pending SUBMITTED jobs before starting new work
         resumed = fal.resume_submitted()
@@ -89,15 +94,36 @@ def _execute_pipeline(*, topic: str, run_id: str, phase0: bool, skip_fal: bool =
 
     print(f"[1-2] Generating draft beat sheet -> {run_dir}")
     draft_plan = generate_draft_plan(
-        topic=topic, settings=settings, gemini=gemini, run_dir=run_dir, phase0=phase0
+        topic=topic, settings=settings, gemini=gemini, run_dir=run_dir,
+        phase0=phase0, target_duration_sec=10.0 if phase0 else float(duration),
     )
+    if plan_only:
+        print(f"\n[PLAN-ONLY] Draft saved to: {run_dir / 'draft_plan.json'}")
+        print(f"Review/edit the script, then continue with:\n  python main.py {'phase0-test' if phase0 else 'run'} --topic \"{topic}\" --run-id {run_id}")
+        return
 
     print("[3-4] Generating narration + word timings + Stage 4 merge decisions...")
     final_plan = generate_audio_and_finalize_beats(
         draft_plan=draft_plan, settings=settings, ledger=ledger, run_dir=run_dir
     )
+    if dry_run:
+        dry_run_video_routes(final_plan, settings)
+        return
+    if review_script:
+        print(f"Narration review: {final_plan['total_audio_sec']:.2f}s")
+        print(f"Audio: {final_plan['audio_path']}")
+        for beat in final_plan["beats"]:
+            print(f"{beat['id']}. {beat['narration']}")
+        print("Run the same command without --review-script after reviewing the narration.")
+        return
 
-    if skip_fal:
+    if free_visuals:
+        print("[5-9] Preparing FLUX.1 Schnell keyframes and imported motion clips...")
+        try:
+            final_plan = prepare_free_visuals(final_plan, run_dir)
+        except (ValueError, OSError) as exc:
+            sys.exit(f"Free visuals failed: {exc}")
+    elif skip_fal:
         print("[5-9] Skipping fal.ai image/video calls (--skip-fal); generating local 2.5D placeholder frames...")
         final_plan = _generate_placeholder_keyframes(final_plan, settings, run_dir)
     else:
@@ -167,12 +193,18 @@ def main() -> None:
     p0 = sub.add_parser("phase0-test", help="Run Phase 0 ~10s 3-beat narrated micro-test")
     p0.add_argument("--topic", required=True, help="Short explainer topic")
     p0.add_argument("--run-id", default="", help="Optional existing run_id to resume")
-    p0.add_argument("--skip-fal", action="store_true", help="Skip paid fal.ai calls and render local 2.5D placeholders")
 
-    p_run = sub.add_parser("run", help="Run full ~30s Short pipeline")
+    p_run = sub.add_parser("run", help="Run 30s (default) or 60s Short pipeline")
     p_run.add_argument("--topic", required=True)
     p_run.add_argument("--run-id", default="")
-    p_run.add_argument("--skip-fal", action="store_true", help="Skip paid fal.ai calls and render local 2.5D placeholders")
+    p_run.add_argument("--duration", type=int, choices=[30, 60], default=30, help="Target Short duration in seconds")
+    for command in (p0, p_run):
+        command.add_argument("--plan-only", action="store_true", help="Stop after draft_plan.json before ElevenLabs TTS")
+        command.add_argument("--dry-run", action="store_true", help="Preview video routes, settings, and cost without fal.ai spend")
+        command.add_argument("--review-script", action="store_true", help="Stop after narration for review")
+        visuals = command.add_mutually_exclusive_group()
+        visuals.add_argument("--skip-fal", action="store_true", help="Preview with local media or placeholders")
+        visuals.add_argument("--free-visuals", action="store_true", help="Use FLUX.1 Schnell and optional local motion clips")
 
     p_rec = sub.add_parser("reconcile", help="Inspect or resolve UNKNOWN provider jobs")
     p_rec.add_argument("--run-id", required=True)
@@ -186,12 +218,16 @@ def main() -> None:
     args = parser.parse_args()
     settings = Settings()
 
-    if args.cmd == "phase0-test":
-        rid = args.run_id or _new_run_id("phase0")
-        _execute_pipeline(topic=args.topic, run_id=rid, phase0=True, skip_fal=args.skip_fal)
-    elif args.cmd == "run":
-        rid = args.run_id or _new_run_id("short30")
-        _execute_pipeline(topic=args.topic, run_id=rid, phase0=False, skip_fal=args.skip_fal)
+    if args.cmd in ("phase0-test", "run"):
+        phase0 = args.cmd == "phase0-test"
+        dur = 10 if phase0 else args.duration
+        rid = args.run_id or _new_run_id("phase0" if phase0 else f"short{dur}")
+        _execute_pipeline(
+            topic=args.topic, run_id=rid, phase0=phase0,
+            skip_fal=args.skip_fal, free_visuals=args.free_visuals,
+            review_script=args.review_script, plan_only=args.plan_only,
+            dry_run=args.dry_run, duration=dur,
+        )
     elif args.cmd == "reconcile":
         run_dir = RUNS_DIR / args.run_id
         ledger = CostLedger(run_dir, max_run_cost_usd=settings.max_run_cost_usd)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
+import time
 from pathlib import Path
 from typing import Any
 
@@ -70,15 +71,22 @@ class GeminiFlashClient:
 
         url = f"{GEMINI_API_BASE}/{self.settings.gemini_flash_model}:generateContent"
         try:
-            resp = requests.post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-goog-api-key": self.settings.gemini_api_key,
-                },
-                json=payload,
-                timeout=180,
-            )
+            resp = None
+            for attempt in range(3):
+                resp = requests.post(
+                    url,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-goog-api-key": self.settings.gemini_api_key,
+                    },
+                    json=payload,
+                    timeout=(30, 600),
+                )
+                if resp.status_code in (429, 503) and attempt < 2:
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                break
+            assert resp is not None
             if 400 <= resp.status_code < 500:
                 self.ledger.release(entry, f"HTTP {resp.status_code}: {resp.text[:300]}")
                 resp.raise_for_status()

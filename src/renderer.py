@@ -109,9 +109,18 @@ def _render_25d_segment(
     settings: Settings,
 ) -> None:
     frames = max(int(round(duration_sec * settings.target_fps)), 15)
+    # Smooth cinematic Ken Burns push/pull + gentle linear pan (no oscillatory shake).
+    beat_idx = int(out_mp4.stem.split("_")[-1])
+    if beat_idx % 2 == 0:
+        zoom = f"1.0+0.12*(on/{frames})"
+    else:
+        zoom = f"1.12-0.12*(on/{frames})"
+    pan_dir = 1 if beat_idx % 2 == 0 else -1
     vf = (
         f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,"
-        f"zoompan=z='min(zoom+0.0022,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"zoompan=z='{zoom}':"
+        f"x='iw/2-(iw/zoom/2)+{pan_dir}*24*(on/{frames}-0.5)':"
+        f"y='ih/2-(ih/zoom/2)':"
         f"d={frames}:s={settings.target_width}x{settings.target_height}:fps={settings.target_fps}"
     )
     cmd = ["ffmpeg", "-y", "-loop", "1", "-i", str(image_path)]
@@ -150,7 +159,8 @@ def _trim_and_scale_video_segment(
 ) -> None:
     vf = (
         f"scale={settings.target_width}:{settings.target_height}:force_original_aspect_ratio=increase,"
-        f"crop={settings.target_width}:{settings.target_height},fps={settings.target_fps}"
+        f"crop={settings.target_width}:{settings.target_height},fps={settings.target_fps},"
+        f"tpad=stop_mode=clone:stop_duration={duration_sec:.3f}"
     )
     cmd = ["ffmpeg", "-y", "-i", str(raw_video)]
     if overlay_png is not None:
@@ -193,9 +203,17 @@ def render_final_short(
     usable_ai_video_sec = 0.0
     usable_25d_sec = 0.0
 
-    for beat in plan["beats"]:
+    beats = plan["beats"]
+    for index, beat in enumerate(beats):
         bid = beat["id"]
-        dur = float(beat["duration_sec"])
+        # Include the pauses between spoken beats, otherwise the assembled video
+        # runs ahead of narration and cuts off its final words.
+        next_start = (
+            float(beats[index + 1]["start_sec"])
+            if index + 1 < len(beats)
+            else float(plan["total_audio_sec"])
+        )
+        dur = max(next_start - float(beat["start_sec"]), 0.05)
         ov_png = _create_overlay_assets(
             label=beat.get("overlay_label", ""),
             show_arrow=bool(beat.get("overlay_arrow", False)),
@@ -206,7 +224,7 @@ def render_final_short(
         )
 
         seg_path = seg_dir / f"seg_{bid}.mp4"
-        if beat.get("raw_video_path") and beat["movement_class"] != "STATIC_25D":
+        if beat.get("raw_video_path") and beat.get("video_status") not in ("LOCAL_25D_PLANNED", "SKIPPED_FAL_25D"):
             _trim_and_scale_video_segment(
                 raw_video=Path(beat["raw_video_path"]),
                 duration_sec=dur,
@@ -264,6 +282,16 @@ def render_final_short(
                 idx += 1
                 break
 
+    # Mix optional background music from assets/music/ (ducked under voice)
+    music_dir = SFX_DIR.parent / "music"
+    if music_dir.exists():
+        music_file = next((p for p in sorted(music_dir.iterdir()) if p.suffix.lower() in (".mp3", ".wav")), None)
+        if music_file is not None:
+            sfx_inputs += ["-stream_loop", "-1", "-i", str(music_file)]
+            sfx_filters.append(f"[{idx}:a]volume=0.12[bgm{idx}]")
+            sfx_labels.append(f"[bgm{idx}]")
+            idx += 1
+
     ass_escaped = ass_path.resolve().as_posix().replace(":", r"\:")
     cmd = ["ffmpeg", "-y", "-i", str(silent_concat), "-i", str(audio_path)] + sfx_inputs
     if sfx_filters:
@@ -277,6 +305,28 @@ def render_final_short(
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     total_final = round(usable_ai_video_sec + usable_25d_sec, 3)
+    if plan.get("phase") != "phase0_micro_test" and total_final > 0:
+        target = float(plan.get("target_duration_sec", 30.0))
+        factor = target / total_final
+        retimed = run_dir / "final_retimed.mp4"
+        retime_cmd = [
+            "ffmpeg", "-y", "-loglevel", "error", "-i", str(final_mp4),
+            "-filter_complex",
+            f"[0:v]setpts=PTS*{factor:.9f},fps={settings.target_fps},"
+            f"tpad=stop_mode=clone:stop_duration=1,trim=duration={target},"
+            "setpts=PTS-STARTPTS[v];"
+            f"[0:a]atempo={1 / factor:.9f},apad,atrim=duration={target}[a]",
+            "-map", "[v]", "-map", "[a]",
+            "-frames:v", str(int(target * settings.target_fps)),
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+            "-movflags", "+faststart", str(retimed),
+        ]
+        subprocess.run(retime_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        retimed.replace(final_mp4)
+        usable_ai_video_sec *= factor
+        usable_25d_sec *= factor
+        total_final = target
     return {
         "final_mp4": str(final_mp4),
         "total_final_sec": total_final,
