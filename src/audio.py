@@ -91,78 +91,89 @@ def generate_audio_and_finalize_beats(
     audio_path = run_dir / "narration.mp3"
     words_path = run_dir / "word_timings.json"
 
-    if final_plan_path.exists() and audio_path.exists():
-        saved = json.loads(final_plan_path.read_text(encoding="utf-8"))
-        target_sec = float(saved.get("target_duration_sec", 60.0))
-        if saved.get("phase") != "phase0_micro_test" and saved.get("total_audio_sec", 0) > target_sec + 5.0:
-            raise ValueError(f"Saved narration exceeds {target_sec:.0f} seconds. Revise the draft before visuals.")
-        return saved
-
     units = _flatten_spoken_segments(draft_plan)
     full_script = " ".join(u["narration"].strip() for u in units)
-    target_sec = float(draft_plan.get("target_duration_sec", 60.0))
-    max_words = 185 if target_sec >= 55.0 else 70
-    if draft_plan.get("phase") != "phase0_micro_test" and len(_tokenize(full_script)) > max_words:
-        raise ValueError(f"Narration exceeds {max_words} words. Shorten the draft before TTS or visuals.")
+    speech_hash = hash_payload(
+        {
+            "voice_id": settings.elevenlabs_voice_id,
+            "model": settings.elevenlabs_model,
+            "units": [u["narration"].strip() for u in units],
+        }
+    )
+    target_sec = draft_plan.get("target_duration_sec")
+
+    reuse_cached_audio = False
+    if final_plan_path.exists() and audio_path.exists() and words_path.exists():
+        saved = json.loads(final_plan_path.read_text(encoding="utf-8"))
+        if saved.get("speech_hash") == speech_hash:
+            reuse_cached_audio = True
+
+    if target_sec is not None and float(target_sec) > 0 and draft_plan.get("phase") != "phase0_micro_test":
+        max_words = 185 if float(target_sec) >= 55.0 else 75
+        if len(_tokenize(full_script)) > max_words:
+            raise ValueError(f"Narration exceeds {max_words} words for {float(target_sec):.0f}s target.")
     char_count = len(full_script)
     est_usd = max((char_count / 1000.0) * settings.cost_elevenlabs_per_1k_chars, 0.005)
 
-    p_hash = hash_payload({"voice_id": settings.elevenlabs_voice_id, "text": full_script})
-    entry = ledger.reserve(
-        step_key="stage3_elevenlabs_tts",
-        stage="Stage 3: ElevenLabs TTS + Alignment",
-        provider="elevenlabs",
-        model_id=settings.elevenlabs_model,
-        payload_hash=p_hash,
-        estimated_usd=est_usd,
-    )
-
-    if entry.status != "COMPLETED":
-        url = (
-            f"https://api.elevenlabs.io/v1/text-to-speech/"
-            f"{settings.elevenlabs_voice_id}/with-timestamps"
-        )
-        try:
-            resp = requests.post(
-                url,
-                headers={
-                    "xi-api-key": settings.elevenlabs_api_key,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "text": full_script,
-                    "model_id": settings.elevenlabs_model,
-                },
-                timeout=60,
-            )
-            if 400 <= resp.status_code < 500:
-                ledger.release(entry, f"HTTP {resp.status_code}: {resp.text[:300]}")
-                resp.raise_for_status()
-            resp.raise_for_status()
-        except requests.RequestException as exc:
-            ledger.mark_unknown(entry, f"ElevenLabs request failed: {exc}")
-            raise
-
-        data = resp.json()
-        audio_bytes = base64.b64decode(data["audio_base64"])
-        audio_path.write_bytes(audio_bytes)
-
-        alignment = data.get("alignment") or data.get("normalized_alignment") or {}
-        word_timings = char_alignment_to_words(alignment)
-        words_path.write_text(
-            json.dumps([asdict(w) for w in word_timings], indent=2),
-            encoding="utf-8",
-        )
-        total_sec = word_timings[-1].end_sec if word_timings else 0.0
-        ledger.commit(
-            entry,
-            actual_usd=est_usd,
-            billed_seconds=round(total_sec, 2),
-            billed_units=f"{char_count} chars",
-            output_meta={"audio_path": str(audio_path), "word_count": len(word_timings)},
-        )
-    else:
+    p_hash = speech_hash
+    if reuse_cached_audio:
         word_timings = [WordTiming(**w) for w in json.loads(words_path.read_text(encoding="utf-8"))]
+    else:
+        entry = ledger.reserve(
+            step_key=f"stage3_elevenlabs_tts_{speech_hash[:8]}",
+            stage="Stage 3: ElevenLabs TTS + Alignment",
+            provider="elevenlabs",
+            model_id=settings.elevenlabs_model,
+            payload_hash=p_hash,
+            estimated_usd=est_usd,
+        )
+
+        if entry.status != "COMPLETED":
+            url = (
+                f"https://api.elevenlabs.io/v1/text-to-speech/"
+                f"{settings.elevenlabs_voice_id}/with-timestamps"
+            )
+            try:
+                resp = requests.post(
+                    url,
+                    headers={
+                        "xi-api-key": settings.elevenlabs_api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "text": full_script,
+                        "model_id": settings.elevenlabs_model,
+                    },
+                    timeout=60,
+                )
+                if 400 <= resp.status_code < 500:
+                    ledger.release(entry, f"HTTP {resp.status_code}: {resp.text[:300]}")
+                    resp.raise_for_status()
+                resp.raise_for_status()
+            except requests.RequestException as exc:
+                ledger.mark_unknown(entry, f"ElevenLabs request failed: {exc}")
+                raise
+
+            data = resp.json()
+            audio_bytes = base64.b64decode(data["audio_base64"])
+            audio_path.write_bytes(audio_bytes)
+
+            alignment = data.get("alignment") or data.get("normalized_alignment") or {}
+            word_timings = char_alignment_to_words(alignment)
+            words_path.write_text(
+                json.dumps([asdict(w) for w in word_timings], indent=2),
+                encoding="utf-8",
+            )
+            total_sec = word_timings[-1].end_sec if word_timings else 0.0
+            ledger.commit(
+                entry,
+                actual_usd=est_usd,
+                billed_seconds=round(total_sec, 2),
+                billed_units=f"{char_count} chars",
+                output_meta={"audio_path": str(audio_path), "word_count": len(word_timings)},
+            )
+        else:
+            word_timings = [WordTiming(**w) for w in json.loads(words_path.read_text(encoding="utf-8"))]
 
     # Map spoken units to exact word-timing windows
     cursor = 0
@@ -187,16 +198,18 @@ def generate_audio_and_finalize_beats(
     final_beats = _apply_stage4_timing_and_merge(draft_plan["beats"], unit_windows)
     final_plan = {
         **draft_plan,
+        "speech_hash": speech_hash,
         "merge_status": "FINALIZED_FROM_STAGE4_AUDIO",
         "audio_path": str(audio_path),
         "total_audio_sec": round(word_timings[-1].end_sec, 3) if word_timings else 0.0,
         "beats": final_beats,
     }
-    if draft_plan.get("phase") != "phase0_micro_test" and final_plan["total_audio_sec"] > 30.0:
-        print(
-            f"WARNING: Recorded narration lasts {final_plan['total_audio_sec']:.1f}s "
-            "(above 30.0s target); continuing anyway."
-        )
+    if target_sec is not None and float(target_sec) > 0 and draft_plan.get("phase") != "phase0_micro_test":
+        if final_plan["total_audio_sec"] > float(target_sec) + 5.0:
+            print(
+                f"WARNING: Recorded narration lasts {final_plan['total_audio_sec']:.1f}s "
+                f"(above {float(target_sec):.0f}s target); continuing anyway."
+            )
     final_plan_path.write_text(json.dumps(final_plan, indent=2), encoding="utf-8")
     return final_plan
 
@@ -211,11 +224,13 @@ def _apply_stage4_timing_and_merge(
         by_beat.setdefault(w["beat_id"], []).append(w)
 
     timed_beats: list[dict[str, Any]] = []
-    for beat in beats:
+    for idx, beat in enumerate(beats):
         wins = by_beat[beat["id"]]
         start_sec = wins[0]["start_sec"]
         end_sec = wins[-1]["end_sec"]
-        dur_sec = round(max(end_sec - start_sec, 0.5), 3)
+        # Include any pause up to the next beat's start_sec so preflight, provider request, and render agree.
+        next_start = by_beat[beats[idx + 1]["id"]][0]["start_sec"] if idx + 1 < len(beats) else end_sec
+        dur_sec = round(max(next_start - start_sec, end_sec - start_sec, 0.5), 3)
         beat_copy = {**beat, "start_sec": start_sec, "end_sec": end_sec, "duration_sec": dur_sec}
 
         # Case 1: Beat already has 2 same-scene sub_beats (Phase 0 merged 5s Kling test)

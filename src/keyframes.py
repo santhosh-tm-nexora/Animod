@@ -8,6 +8,7 @@ from typing import Any
 from src.config import ANCHORS_DIR, Settings
 from src.fal_queue import FalQueueClient, download_file, file_to_data_uri
 from src.gemini_client import GeminiFlashClient
+from src.ledger import hash_payload
 
 
 def _find_anchor_sheet(scene_id: str) -> Path | None:
@@ -27,7 +28,7 @@ def generate_and_qa_keyframes(
     gemini: GeminiFlashClient,
     run_dir: Path,
 ) -> dict[str, Any]:
-    """Generate start/end keyframes per beat and run Dual-Frame QA before any video spend."""
+    """Generate start keyframes per beat and run Continuity Vision QA before any video spend."""
     kf_dir = run_dir / "keyframes"
     kf_dir.mkdir(parents=True, exist_ok=True)
 
@@ -38,15 +39,15 @@ def generate_and_qa_keyframes(
         scene_id = beat.get("scene_id", f"scene_{bid}")
         identity = beat.get("continuity_id")
         anchor_key = ("identity", identity) if identity else ("scene", scene_id)
-        start_path = kf_dir / f"beat_{bid}_start.png"
-        end_path = kf_dir / f"beat_{bid}_end.png"
+        cached_anchor = anchor_cache.get(anchor_key) or _find_anchor_sheet(scene_id)
+        kf_hash = hash_payload({"prompt": beat.get("start_prompt", ""), "anchor": str(cached_anchor or "")})[:8]
+        start_path = kf_dir / f"beat_{bid}_{kf_hash}_start.png"
 
         # 1. Start frame: reuse local anchor sheet or prior scene anchor via Gemini Edit, else FLUX 3
-        cached_anchor = anchor_cache.get(anchor_key) or _find_anchor_sheet(scene_id)
         if not start_path.exists():
             if cached_anchor is not None:
                 res = fal.run_job(
-                    step_key=f"beat_{bid}_start_edit",
+                    step_key=f"beat_{bid}_{kf_hash}_start_edit",
                     stage="Stage 6: Continuity Start Frame (Gemini Edit)",
                     model_id=settings.gemini_image_edit_model,
                     payload={
@@ -65,7 +66,7 @@ def generate_and_qa_keyframes(
                 download_file(res["images"][0]["url"], start_path)
             else:
                 res = fal.run_job(
-                    step_key=f"beat_{bid}_start_flux",
+                    step_key=f"beat_{bid}_{kf_hash}_start_flux",
                     stage="Stage 5: Anchor Keyframe (FLUX 3)",
                     model_id=settings.flux_image_model,
                     payload={
@@ -77,58 +78,26 @@ def generate_and_qa_keyframes(
                     billed_units="1 image (1k)",
                 )
                 download_file(res["images"][0]["url"], start_path)
+
+        # 2. Continuity & Quality QA against approved anchor (when available) before video spend
+        if cached_anchor is not None and cached_anchor != start_path:
+            qa = gemini.generate_json(
+                step_key=f"beat_{bid}_{kf_hash}_continuity_qa",
+                stage="Stage 7: Anchor Continuity Vision QA",
+                prompt=(
+                    "Compare Image 1 (approved reference anchor) and Image 2 (new shot frame) for a 3D explainer. "
+                    "Check: (1) consistent character/prop identity and colors, (2) clean 3D geometry without extra limbs or unintended text. "
+                    'Return JSON ONLY: {"pass": true|false, "reason": "..."}'
+                ),
+                image_paths=[cached_anchor, start_path],
+                temperature=0.1,
+            )
+            beat["continuity_qa"] = qa
+            if not qa.get("pass", True):
+                beat["fallback_note"] = f"Continuity QA warning: {qa.get('reason', '')}"
+
         anchor_cache.setdefault(anchor_key, cached_anchor or start_path)
-
         beat["start_frame_path"] = str(start_path)
-
-        # 2. End frame (only needed for CAMERA_CUTAWAY FLF2V on Wan 2.7)
-        if beat["movement_class"] == "CAMERA_CUTAWAY" and beat.get("end_prompt"):
-            passed = False
-            for attempt in range(settings.max_image_retries + 1):
-                if attempt > 0 or not end_path.exists():
-                    edit_res = fal.run_job(
-                        step_key=f"beat_{bid}_end_edit_try{attempt}",
-                        stage="Stage 6: End Frame (Gemini Edit <=30% delta)",
-                        model_id=settings.gemini_image_edit_model,
-                        payload={
-                            "prompt": (
-                                f"Keep exact same 3D scene, character, colors, and lighting. "
-                                f"Apply only this small <=30% change: {beat['end_prompt']}"
-                            ),
-                            "image_urls": [file_to_data_uri(start_path)],
-                            "aspect_ratio": "9:16",
-                            "num_images": 1,
-                        },
-                        estimated_usd=settings.cost_gemini_edit,
-                        billed_units="1 image",
-                    )
-                    download_file(edit_res["images"][0]["url"], end_path)
-
-                qa = gemini.generate_json(
-                    step_key=f"beat_{bid}_dual_qa_try{attempt}",
-                    stage="Stage 7: Dual-Frame Vision QA",
-                    prompt=(
-                        "Compare Image 1 (start_frame) and Image 2 (end_frame) for a 3D explainer clip. "
-                        "Check: (1) consistent character/object identity and colors, (2) consistent background/lighting, "
-                        "(3) no extra limbs, melted geometry, or unintended text. "
-                        'Return JSON ONLY: {"pass": true|false, "reason": "..."}'
-                    ),
-                    image_paths=[start_path, end_path],
-                    temperature=0.1,
-                )
-                beat["dual_frame_qa"] = qa
-                if qa.get("pass", False):
-                    passed = True
-                    break
-
-            if passed:
-                beat["end_frame_path"] = str(end_path)
-            else:
-                # Exhausted MAX_IMAGE_RETRIES: prevent wasting video spend on broken geometry
-                beat["end_frame_path"] = None
-                beat["movement_class"] = "STATIC_25D"
-                beat["fallback_note"] = (
-                    "Dual-Frame QA failed after MAX_IMAGE_RETRIES; beat switched to STATIC_25D."
-                )
+        beat["end_frame_path"] = None
 
     return plan

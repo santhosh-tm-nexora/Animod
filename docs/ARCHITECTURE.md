@@ -1,140 +1,118 @@
-# Automated 3D YouTube Shorts Architecture (Zack D.–Style Blueprint)
+# animod — Automated 3D YouTube Shorts Architecture
 
-> **Design Target (To Benchmark in Phase 0):** Broad *"What-If / Science / Disasters / History"* 3D explainer Shorts (`30s–45s`, `1080×1920` vertical), engineered for **fast-cut stylized 3D visual quality**, **<3 minutes human review**, and **~$2.65–$3.50 per 30s video** when beats are merged cleanly (or **~$3.80–$4.50** without beat merging).
-
----
-
-## 1. Clarification: Does "2.5D Fallback" Downgrade the Whole Video?
-
-**No — never.**
-* **Clip-level only:** 2.5D camera motion applies **only to individual 1.5–2.5s beats** (either planned emphasis/X-ray beats, or an isolated rescue if a single beat fails QA). It **never** converts the rest of the pipeline or the full video to 2.5D.
-* **Still 3D visuals:** Every 2.5D beat uses a **full 3D Blender-style rendered image** (from FLUX 3 / Gemini Flash Image Edit) with fast camera push-in, impact shake, or glowing SVG arrow/X-ray callouts via FFmpeg/Remotion.
-* **Your 3D proficiency remains intact:** The merged example budgets **~20 billed generation seconds before trims** across **Wan 2.7** + **Kling 2.6 Pro**, and we will measure the actual usable share in the finished Short.
+> **Current Implementation:** Story-driven `1080×1920` (9:16, 30 fps) 3D animated explainer Shorts in English. Supports script-driven duration (or explicit `--duration 30` / `60`), manual `--facts-file` grounding, `--plan-only` script review, `--dry-run` full-run preflight pricing, and `--skip-fal` / `--free-visuals` local testing.
 
 ---
 
-## 2. Final Locked Tech Stack (Configurable Model IDs)
+## 1. Tech Stack & Swappable Model IDs (`src/config.py`)
 
-All model IDs are stored in `config.py` for one-line swaps. Runs on **3 API keys** (`Gemini API`, `fal.ai`, `ElevenLabs`) plus local compute (`Python` + `FFmpeg` + `Remotion`).
+Runs on **3 API keys** (`GEMINI_API_KEY`, `ELEVENLABS_API_KEY`, `FAL_KEY`) plus local **Python** + **FFmpeg / FFprobe**.
 
-| Layer | Locked Choice | Verified Specs & Cost Driver |
+| Layer | Configured Model / Tool | Role & Billing Basis |
 | :--- | :--- | :--- |
-| **Orchestrator & QA UI** | **Python (FastAPI + CLI)** + Web Grid | Runs pipeline, enforces cost caps, serves review grid ($0) |
-| **Director / Script / Vision QA** | **Gemini Flash** (Gemini API) | Beat-sheet JSON, physics guardrail, dual-frame & 5-frame clip QA (~$0.01/video) |
-| **Anchor 3D Renders** | **FLUX 3 Image** (`blackforestlabs/flux-3/text-to-image`) | Base stylized 3D scenes (~$0.048 per 1K image; FLUX 3 Klein ~$0.009) |
-| **Shot-to-Shot Continuity** | **Gemini Flash Image Edit** (fal.ai) | Consecutive poses & matching end-frames from anchor pack (~$0.0398/image) |
-| **3D Camera / Cutaway Video** | **Wan 2.7** (`fal-ai/wan/v2.7/image-to-video`) | **2–15s** integer `FLF2V` (720p: **$0.10/sec**, 1080p: $0.15/sec) |
-| **Character / Dummy Action Video** | **Kling 2.6 Pro — Audio OFF** (`fal-ai/kling-video/v2.6/pro/image-to-video`) | Native **1080p** character physics at **$0.07/sec**, **5s ($0.35) or 10s ($0.70) min** |
-| **Voiceover + Timestamps** | **ElevenLabs Flash / Turbo** | Fast narration + character-to-word alignment parser (~$0.04/1K chars → ~$0.02/30s) |
-| **Overlays, Trimming & Export** | **FFmpeg + Remotion** + Local SFX | 2.5D camera motion, SVG arrows/labels, beat trimming, captions, SFX mix ($0) |
+| **CLI & Orchestrator** | `main.py` + `src/ledger.py` | Pipeline runner, `--plan-only`, `--dry-run`, `reconcile`, `report`, `MAX_RUN_COST_USD=7.50` ($0) |
+| **Director / Continuity / QA** | **Gemini 3.8 Flash** (`GEMINI_FLASH_MODEL`) | Story-driven beat-sheet JSON, Continuity Vision QA, 5-frame clip QA (`timeout=(30, 600)`) |
+| **Narration & Word Timings** | **ElevenLabs** (`eleven_flash_v2_5`) | English TTS + word-level timestamps; cached by `speech_hash` (`voice_id`, `model`, lines) |
+| **Anchor 3D Keyframes** | **FLUX 3** (`blackforestlabs/flux-3/text-to-image`) | Initial 9:16 3D CGI keyframe (~$0.048 / 1K image) |
+| **Shot Continuity Frames** | **Gemini 2.5 Flash Image Edit** (`fal-ai/gemini-25-flash-image/edit`) | Subsequent shots anchored via `continuity_id` / `assets/anchors/` (~$0.0398 / image) |
+| **3D Camera Orbits & Reveals** | **H3 Max** (`minimax/h3-max/camera-controls`) | `CAMERA_CUTAWAY`: 5–15s @ `768P` using explicit `free_camera_preset` or `camera_trajectory` (~$0.08/s) |
+| **Character / Physical Action** | **Kling 2.6 Pro** (`fal-ai/kling-video/v2.6/pro/image-to-video`) | `CHARACTER_ACTION`: 5s ($0.35) or 10s ($0.70) silent (`generate_audio=false`, `$0.07/s`) |
+| **Supporting Motion** | **LTX-2.3 22B** (`fal-ai/ltx-2.3-22b/image-to-video`) | `SECONDARY_MOTION`: `720×1280`, `121` frames @ `25` fps (`4.84s`, pixel-billed via `LTX_VIDEO_CONFIG`) |
+| **Assembly, Overlays & Export** | **Local FFmpeg + Pillow** (`src/renderer.py`) | `STATIC_25D` holds/pans, timed SVG/PNG callouts, `.ass` word captions, SFX + ducked music ($0) |
 
 ---
 
-## 3. End-to-End Workflow Diagram
+## 2. End-to-End Workflow Diagram
 
 ```mermaid
 flowchart TD
-    A["1. Topic Input & Hook Check"] --> B["2. Draft Beat-Sheet JSON + Physics Guardrail (Gemini Flash)"]
-    B --> C["3. Voiceover + Char-to-Word Timestamps (ElevenLabs Flash/Turbo)"]
-    C --> D["4. Timing Lock & Final 5s Beat-Merge Decision"]
+    A["1. Topic + Optional --facts-file"] --> B["2. Story-Driven Draft Beat Sheet (src/planner.py / Gemini Flash)"]
+    B --> C{"--plan-only?"}
+    C -- "Yes" --> C1["Stop at draft_plan.json for Human Script Review"]
+    C1 -. "Resume with --run-id" .-> D
+    C -- "No" --> D["3. ElevenLabs TTS + Word Timings (src/audio.py, cached by speech_hash)"]
+    D --> E["4. Stage 4 Window Lock (next_start - start_sec, incl. pauses)"]
+    E --> F{"--dry-run?"}
+    F -- "Yes" --> F1["Print Routes, Billed Settings & Full Cost Estimate ($0 fal)"]
+    F -- "No" --> G["5. Preflight Gate: validate_and_price_plan()"]
 
-    E0["Local 3D Anchor Pack (Cached Style/Character Sheets)"] --> F
-    D --> E["5. Anchor Keyframe Gen (FLUX 3 Image)"]
-    E --> F["6. Continuity & End-Frames <=30% Delta (Gemini Flash Image Edit)"]
-    F --> G{"7. Dual-Frame QA Gate (Gemini Flash)"}
-    G -- "Drift / Bad Limbs (Max 2 retries)" --> F
-    G -- "Pass" --> H{"8. Cost-Aware Movement Router"}
+    G -- "Empty / Unknown Route / Duration Exceeded / Invalid H3 Move / Over Cap" --> G1["Abort Before Any fal.ai Spend"]
+    G -- "Pass" --> H["6. Start Keyframes + Anchor Continuity QA (src/keyframes.py)"]
+    H --> I{"7. Movement Router (src/video_router.py)"}
 
-    H -- "Emphasis / Diagram (~33%)" --> I1["Local 2.5D Motion on 3D Render (FFmpeg/Remotion - $0)"]
-    H -- "2s-4s 3D Camera / Cutaway (~33%)" --> I2["Wan 2.7 FLF2V 720p (Integer 2-15s @ $0.10/s)"]
-    H -- "Character Action - Merged 5s Slot (~33%)" --> I3["Kling 2.6 Pro generate_audio=false - 1st Gen (5s @ $0.35)"]
+    I -- "CAMERA_CUTAWAY (5-15s)" --> J1["H3 Max 768P (free_camera_preset / camera_trajectory)"]
+    I -- "CHARACTER_ACTION (5s or 10s)" --> J2["Kling 2.6 Pro (generate_audio=false)"]
+    I -- "SECONDARY_MOTION (<=4.84s)" --> J3["LTX-2.3 22B (720x1280, 121f @ 25fps)"]
+    I -- "STATIC_25D" --> J4["Local Still Hold / Explicit still_motion ($0)"]
 
-    I2 --> J{"9. 5-Frame Filmstrip QA (Initial Screen -> Gemini Flash)"}
-    I3 --> J
-    J -- "Fail (1 Regeneration / Max 1 retry)" --> H
-    J -- "Pass" --> K["10. Clip-Grid QA UI (3-Min Human Check)"]
-    I1 --> K
+    J1 --> K["8. ffprobe + Content-Hashed 5-Frame Strip QA (Gemini Flash)"]
+    J2 --> K
+    J3 --> K
+    K -- "Fail (Max 1 retry) -> Exhausted" --> J4
+    K -- "Pass" --> L["9. Stage 11 Assembly (src/renderer.py)"]
+    J4 --> L
 
-    K -- "1-Click Fix: 2.5D / Cross-Route / Hero" --> H
-    K -- "Approve All Tiles" --> L["11. Trim Clips + SVG Arrows/Labels + Captions + SFX -> 1080x1920 .mp4"]
+    L --> M["10. Export 1080x1920 @ 30fps MP4 + ffprobe Verification -> Human Review"]
 ```
 
 ---
 
-## 4. Critical Cost & Quality Rules (Addressing Real API Constraints)
+## 3. Core Pipeline Guarantees
 
-### A. Solving Kling's 5-Second Minimum & Wan's Integer Duration
-`Kling 2.6 Pro` only outputs **5s ($0.35)** or **10s ($0.70)**, and `Wan 2.7` only accepts **integer** durations (`2, 3, ... 15`s). To prevent wasted spend or API errors:
-1. **Merge Consecutive Same-Scene Character Beats (After Stage 4):** Using actual word timestamps from ElevenLabs, pair two adjacent ~2.5s character beats in the same scene/angle into a single **5s Kling generation**, then trim/split at Stage 11.
-2. **Explicit Silent Flag on Kling:** Always pass `"generate_audio": false` in the Kling 2.6 Pro payload to lock the `$0.07/s` silent rate.
-3. **Integer-Second Rounding on Wan 2.7:** Use `math.ceil(beat_sec)` (minimum `2`s) when calling `fal-ai/wan/v2.7/image-to-video` (e.g., a `2.5s` beat requests `duration: 3` at 720p = `$0.30`), then trim to `2.5s` in FFmpeg.
-4. **One Generation First (No Blind Parallelism):** Run **1 generation** on Kling first ($0.35). Trigger **1 regeneration** *only* if Stage 9 QA detects broken physics/morphing (Kling 2.6 Pro exposes no `seed` input).
-5. **Verify Output Dimensions:** Check the downloaded Kling clip's actual resolution via `ffprobe` before labeling it 1080p; keep Wan 2.7 at 720p ($0.10/s vs $0.15/s).
+### A. Story-Driven Planning & Checkpoints
+- **No Forced Shot Quotas:** `src/planner.py` lets Gemini choose the shot count, pacing, and route mix based on what each story needs (including omitting LTX or using longer continuous Kling/H3 shots).
+- **Optional Target Duration:** Leaving `--duration` unset (`0`) exports at the natural ElevenLabs voiceover duration (`1.0x` audio speed, no `atempo` stretching). Setting `--duration 30` or `60` enables word-count checks and exact duration retiming.
+- **Safe Resume (`speech_hash`):** Editing camera presets, prompts, or routes in `draft_plan.json` and resuming with `--run-id` reuses cached `narration.mp3` and `word_timings.json` while rebuilding shot windows and merges. Editing any spoken line triggers a fresh TTS job.
 
-### B. Anti-Fallback Rules (Stopping Failures Upfront)
-1. **One Action + One Camera Rule:** Force Stage 2 JSON to **1 subject + 1 simple verb + 1 camera state** per beat.
-2. **Small Delta Between Start & End Frames (≤30% Change):** Keep camera angle and lighting locked in **Gemini Flash Image Edit**, changing *only* pose/object position slightly so Wan `FLF2V` never has to hallucinate missing geometry.
-3. **Banned Visuals List:** Never script **small readable text, multi-person crowds, complex interlocking gears, or tangled fingers**—rewrite into single-object close-ups or glowing **SVG overlay callouts** added cleanly in Stage 11.
-4. **Reference-Guided Style Wrapper:** Default to **reference-guided semi-realistic 3D CGI** (`stylized semi-realistic 3D CGI render, soft studio lighting, clean materials; NO motion blur, NO text, NO extra limbs`), or toggle to `matte 3D clay` in `config.py` if you prefer mannequins.
-5. **Dual-Frame Vision QA (Before Video Spend):** Gemini Flash inspects `[start_frame, end_frame]` side-by-side before calling Wan/Kling—catching drift on a $0.04 image instead of a $0.20–$0.35 clip.
-6. **5-Frame Filmstrip QA:** Extract **5 evenly spaced frames** via FFmpeg from every generated video clip and send them in one Gemini Flash call to catch mid-clip morphing.
+### B. Pre-Spend Validation & Cache Integrity
+- **Preflight (`validate_and_price_plan`):** Rejects empty plans, unknown `movement_class` routes, unsupported H3 `camera_preset` values, shots longer than the chosen model can cover (`>15s` H3, `>10s` Kling, `>4.84s` LTX), and plans whose worst-case cost (committed spend + keyframes + video + retries) exceeds `MAX_RUN_COST_USD`.
+- **Content-Hashed Caches:** Keyframes hash `start_prompt + anchor` (`kf_hash`), video clips hash `model_id + payload` (`req_hash`), and 5-frame QA strips/verdicts hash the `.mp4` bytes (`clip_hash`).
+- **Idempotent Ledger (`src/ledger.py`):** Tracks every provider request in `ledger.jsonl`; interrupted `SUBMITTED` fal.ai jobs are resumed via `fal.resume_submitted()`, and ambiguous timeouts are marked `UNKNOWN` for `python main.py reconcile`.
 
----
-
-## 4. Stage 11: Trimming, SVG Overlays & Final Assembly
-
-1. **Exact Beat Trimming:** Trims each 5s Kling or variable Wan clip cleanly to the exact `end_ms - start_ms` window from ElevenLabs timestamps.
-2. **SVG / Vector Overlay Layer:** Renders crisp glowing red arrows, pulsing X-ray circles, stress highlights, and short callout labels (`"3000m"`, `"400 PSI"`) directly over the 3D video.
-3. **Audio & SFX Sync:** Places local royalty-free SFX (`whoosh`, `crack`, `impact`, `heartbeat`) on beat cuts + subtle background tension bed.
-4. **Caption Burn & Export:** Syncs high-contrast word-by-word captions and exports `1080×1920` `.mp4`.
+### C. Stage 11 Rendering (`src/renderer.py`)
+- **Still Shots:** `STATIC_25D` defaults to a **steady hold** (`still_motion="hold"`), applying push/pull/pan only when explicitly requested.
+- **Timed Overlays:** Supports whole-shot callouts or shot-relative / spoken-cue timing (`overlay_start_sec`, `overlay_end_sec`, `overlay_cue`) via FFmpeg `enable='between(t,...)'`.
+- **Audio & Export:** Burns centered `.ass` word-by-word captions, mixes local `assets/sfx/` cues and optional looped `assets/music/` at `volume=0.12`, exports `runs/<run_id>/final_short.mp4`, and verifies `1080×1920` and duration via `probe_video()`.
 
 ---
 
-## 5. Phase 0: Mandatory $1 Micro-Test & Milestone 1 (Before Building the Full UI)
-
-Benchmark real output quality and pass rates with a **3-beat micro-test (~10s total, ~$0.85–$1.00)** before building the full QA UI:
-1. **Beat 1 (`CAMERA_CUTAWAY`):** 1 FLUX 3 anchor + 1 Gemini Edit end-frame → **Wan 2.7 (`duration: 3` @ 720p = $0.30)**, trimmed to 2.5s
-2. **Beat 2 (`CHARACTER_ACTION` — Merged 5s Test):** 1 Gemini Edit start frame → **Kling 2.6 Pro (`generate_audio: false`, 5s @ 1080p = $0.35)** covering **two consecutive 2.5s spoken actions**, reviewed at normal speed to verify both halves land on cue
-3. **Beat 3 (`STATIC_25D`):** 1 FLUX 3 3D render → **FFmpeg/Remotion zoom + SVG glowing arrow ($0)**
-
-**Milestone 1:** Produce **one complete 30-second Short**, logging actual API spend (including rejected clips) and hands-on review time before building the full web QA grid.
-
----
-
-## 6. Implementation Blueprint
+## 4. Repository Structure
 
 ```text
 animod/
 ├── assets/
-│   ├── anchors/               # Cached 3D character/style sheets & studio rooms
-│   └── sfx/                   # Royalty-free local whooshes, cracks, impacts, risers
+│   ├── anchors/               # Optional local character/prop reference images
+│   ├── music/                 # Optional background music (.mp3/.wav, auto-ducked at 0.12)
+│   └── sfx/                   # Optional local SFX cues (.wav/.mp3)
 ├── docs/
-│   └── ARCHITECTURE.md        # This architecture specification
+│   └── ARCHITECTURE.md        # Current architecture specification
 ├── src/
-│   ├── config.py              # Model IDs (swappable), API keys, budget/retry caps, style prompt
-│   ├── planner.py             # Stage 1-2: Gemini Flash script + physics guardrail + draft beats
-│   ├── audio.py               # Stage 3-4: ElevenLabs Flash/Turbo + word timestamps
-│   ├── keyframes.py           # Stage 5-7: FLUX 3 + Gemini Edit + Dual-Frame QA
-│   ├── video_router.py        # Stage 8-9: Wan 2.7 / Kling 2.6 Pro (1-seed) + 5-frame strip QA
-│   ├── qa_ui/                 # Stage 10: FastAPI + lightweight clip-grid review UI
-│   └── renderer.py            # Stage 11: Trim clips, SVG arrows/labels, captions, SFX & 1080p export
-├── runs/                      # Per-video outputs, beat JSONs, logs, cost ledger
-└── main.py                    # End-to-end CLI + 3-beat test runner
+│   ├── config.py              # Swappable model IDs, unit costs, retry/budget caps
+│   ├── ledger.py              # CostLedger reservations, commits, UNKNOWN reconciliation
+│   ├── gemini_client.py       # Gemini Flash REST client (timeout=(30,600), 429/503 retry)
+│   ├── fal_queue.py           # fal.ai queue client with resume_submitted()
+│   ├── planner.py             # Story-driven draft beat-sheet + Phase 0 3-model pilot
+│   ├── audio.py               # ElevenLabs TTS, speech_hash cache, Stage 4 window lock
+│   ├── keyframes.py           # FLUX 3 / Gemini Edit start frames + Continuity QA
+│   ├── free_visuals.py        # Optional --free-visuals local/free frame preparation
+│   ├── video_router.py        # Preflight + H3 Max / Kling / LTX-2.3 routing + 5-frame QA
+│   └── renderer.py            # FFmpeg assembly, timed overlays, captions, SFX/music, export
+├── runs/                      # Per-run drafts, plans, audio, clips, ledger, final_short.mp4
+└── main.py                    # CLI: phase0-test, run, reconcile, report
 ```
 
 ---
 
-## 7. Realistic Unit Economics (Per 30s Video)
+## 5. Typical CLI Commands
 
-| Component | Merged-Beat Hybrid *(Target)* | Unmerged Kling / Standard Retry |
-| :--- | :--- | :--- |
-| **Gemini Flash** (Script + Dual-Frame QA + 5-Frame QA) | ~$0.01 | ~$0.01 |
-| **Keyframes** (FLUX 3 + Gemini Flash Edit, ~12 imgs w/ retries) | ~$0.50 | ~$0.55 |
-| **Wan 2.7 720p** (~10s across 3–4 beats @ $0.10/s) | ~$1.00 | ~$1.25 |
-| **Kling 2.6 Pro 1080p, Audio OFF** (2 merged 5s vs 4 separate 5s @ $0.35) | ~$0.70 | ~$1.40 |
-| **Retry Buffer** (~25% on video clips) | ~$0.43 | ~$0.66 |
-| **ElevenLabs Flash/Turbo** (~500 chars) | ~$0.02 | ~$0.02 |
-| **FFmpeg / Remotion (2.5D, Trim, SVG Overlays, SFX)** | $0.00 | $0.00 |
-| **Estimated Total Per 30s Short** | **~$2.65 – $3.15** | **~$3.85 – $4.50** |
+```powershell
+# 1. Generate script only (review draft_plan.json before TTS or fal.ai spend)
+python main.py phase0-test --topic "Your topic" --plan-only
 
-> **Hard Cost Guardrail & Idempotency:** Enforce `MAX_IMAGE_RETRIES=2`, `MAX_VIDEO_RETRIES=1`, and `MAX_RUN_COST_USD=4.50` in `config.py`. **Reserve** the estimated charge before each paid API call, **save the provider job ID** to resume polling after a timeout, and if a submission times out *before* receiving a job ID, mark it **`UNKNOWN`** and reconcile before retrying so a rerun never double-buys the same clip.
+# 2. Preview routes, billed settings, and full cost estimate ($0 fal.ai spend)
+python main.py phase0-test --topic "Your topic" --run-id <run_id> --dry-run
+
+# 3. Run full 3-model pilot or story-driven Short (stops at final_short.mp4 for review)
+python main.py phase0-test --topic "Your topic" --run-id <run_id>
+python main.py run --topic "Your topic" --facts-file facts.txt --plan-only
+```

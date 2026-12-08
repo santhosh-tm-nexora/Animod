@@ -18,7 +18,7 @@ from src.keyframes import generate_and_qa_keyframes
 from src.ledger import CostLedger
 from src.planner import generate_draft_plan
 from src.renderer import render_final_short
-from src.video_router import dry_run_video_routes, route_and_generate_videos
+from src.video_router import dry_run_video_routes, probe_video, route_and_generate_videos, validate_and_price_plan
 
 
 def _new_run_id(prefix: str) -> str:
@@ -70,7 +70,8 @@ def _generate_placeholder_keyframes(plan: dict, settings: Settings, run_dir: Pat
 
 def _execute_pipeline(
     *, topic: str, run_id: str, phase0: bool, skip_fal: bool = False, free_visuals: bool = False,
-    review_script: bool = False, plan_only: bool = False, dry_run: bool = False, duration: int = 30,
+    review_script: bool = False, plan_only: bool = False, dry_run: bool = False, duration: int | None = None,
+    facts_file: str = "",
 ) -> None:
     settings = Settings()
     use_fal = not (skip_fal or free_visuals or plan_only or dry_run)
@@ -92,10 +93,12 @@ def _execute_pipeline(
     else:
         fal = None
 
+    facts_text = Path(facts_file).read_text(encoding="utf-8") if facts_file else ""
     print(f"[1-2] Generating draft beat sheet -> {run_dir}")
     draft_plan = generate_draft_plan(
         topic=topic, settings=settings, gemini=gemini, run_dir=run_dir,
-        phase0=phase0, target_duration_sec=10.0 if phase0 else float(duration),
+        phase0=phase0, target_duration_sec=10.0 if phase0 else (float(duration) if duration else None),
+        facts_text=facts_text,
     )
     if plan_only:
         print(f"\n[PLAN-ONLY] Draft saved to: {run_dir / 'draft_plan.json'}")
@@ -107,7 +110,7 @@ def _execute_pipeline(
         draft_plan=draft_plan, settings=settings, ledger=ledger, run_dir=run_dir
     )
     if dry_run:
-        dry_run_video_routes(final_plan, settings)
+        dry_run_video_routes(final_plan, settings, committed_usd=ledger.committed_usd())
         return
     if review_script:
         print(f"Narration review: {final_plan['total_audio_sec']:.2f}s")
@@ -127,18 +130,21 @@ def _execute_pipeline(
         print("[5-9] Skipping fal.ai image/video calls (--skip-fal); generating local 2.5D placeholder frames...")
         final_plan = _generate_placeholder_keyframes(final_plan, settings, run_dir)
     else:
-        print("[5-7] Generating keyframes & Dual-Frame QA...")
+        validate_and_price_plan(final_plan, settings, ledger=ledger)
+        print("[5-7] Generating keyframes & Continuity Vision QA...")
         final_plan = generate_and_qa_keyframes(
             plan=final_plan, settings=settings, fal=fal, gemini=gemini, run_dir=run_dir
         )
 
-        print("[8-9] Routing video generation (Wan 2.7 / Kling 2.6 Pro) + 5-frame QA...")
+        print("[8-9] Routing video generation (H3 Max / Kling 2.6 Pro / LTX-2.3) + 5-frame QA...")
         final_plan = route_and_generate_videos(
             plan=final_plan, settings=settings, fal=fal, gemini=gemini, run_dir=run_dir
         )
 
     print("[11] Trimming clips, rendering overlays/captions, and exporting 1080x1920 MP4...")
     render_stats = render_final_short(plan=final_plan, settings=settings, run_dir=run_dir)
+    export_probe = probe_video(Path(render_stats["final_mp4"]))
+    print(f"Verified export: {export_probe['width']}x{export_probe['height']}, {export_probe['duration_sec']:.2f}s")
 
     summary = {
         "run_id": run_id,
@@ -197,8 +203,9 @@ def main() -> None:
     p_run = sub.add_parser("run", help="Run 30s (default) or 60s Short pipeline")
     p_run.add_argument("--topic", required=True)
     p_run.add_argument("--run-id", default="")
-    p_run.add_argument("--duration", type=int, choices=[30, 60], default=30, help="Target Short duration in seconds")
+    p_run.add_argument("--duration", type=int, default=0, help="Optional target duration in seconds (0 = script-driven)")
     for command in (p0, p_run):
+        command.add_argument("--facts-file", default="", help="Optional path to approved facts & source URLs")
         command.add_argument("--plan-only", action="store_true", help="Stop after draft_plan.json before ElevenLabs TTS")
         command.add_argument("--dry-run", action="store_true", help="Preview video routes, settings, and cost without fal.ai spend")
         command.add_argument("--review-script", action="store_true", help="Stop after narration for review")
@@ -220,13 +227,13 @@ def main() -> None:
 
     if args.cmd in ("phase0-test", "run"):
         phase0 = args.cmd == "phase0-test"
-        dur = 10 if phase0 else args.duration
-        rid = args.run_id or _new_run_id("phase0" if phase0 else f"short{dur}")
+        dur = 10 if phase0 else (args.duration or None)
+        rid = args.run_id or _new_run_id("phase0" if phase0 else (f"short{dur}" if dur else "short"))
         _execute_pipeline(
             topic=args.topic, run_id=rid, phase0=phase0,
             skip_fal=args.skip_fal, free_visuals=args.free_visuals,
             review_script=args.review_script, plan_only=args.plan_only,
-            dry_run=args.dry_run, duration=dur,
+            dry_run=args.dry_run, duration=dur, facts_file=args.facts_file,
         )
     elif args.cmd == "reconcile":
         run_dir = RUNS_DIR / args.run_id

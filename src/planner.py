@@ -39,6 +39,7 @@ Output valid JSON ONLY matching this exact schema:
       "id": 1,
       "narration": "short spoken sentence (~2.5s, 6-8 words)",
       "movement_class": "CAMERA_CUTAWAY",
+      "camera_preset": "orbit_right",
       "scene_id": "scene_cutaway",
       "camera_setup": "same_angle_push_in",
       "subject": "single main 3D subject",
@@ -79,7 +80,7 @@ Output valid JSON ONLY matching this exact schema:
     {{
       "id": 3,
       "narration": "punchy final 2.5s reveal line (5-7 words)",
-      "movement_class": "STATIC_25D",
+      "movement_class": "SECONDARY_MOTION",
       "scene_id": "scene_diagram_reveal",
       "camera_setup": "macro_closeup",
       "subject": "single focal object cutaway",
@@ -111,45 +112,58 @@ def generate_draft_plan(
     run_dir: Path,
     phase0: bool = True,
     target_duration_sec: float | None = None,
+    facts_text: str = "",
 ) -> dict[str, Any]:
     """Stages 1-2: Produce draft beat-sheet JSON (final 5s merge happens in Stage 4)."""
     draft_path = run_dir / "draft_plan.json"
     if draft_path.exists():
         return json.loads(draft_path.read_text(encoding="utf-8"))
 
-    dur = 10.0 if phase0 else float(target_duration_sec or 30.0)
+    dur = 10.0 if phase0 else (float(target_duration_sec) if target_duration_sec and target_duration_sec > 0 else None)
     if phase0:
         prompt = build_phase0_draft(topic, settings)["prompt"]
-    elif dur >= 55.0:
+    elif dur is not None and dur >= 55.0:
+        facts_block = f"\nApproved Fact Sheet (cite claim IDs in each beat's fact_refs):\n{facts_text}\n" if facts_text else ""
         prompt = f"""
-You are a 3D YouTube Shorts director creating a 60-second (14 shots, 3-5s each) English draft beat sheet for:
+You are a 3D YouTube Shorts director creating a 60-second English draft beat sheet for:
 "{topic}"
-
-Return JSON with keys: "topic", "character_bible" (fixed visual description of recurring character and main prop), "beats" (array of 14 beat objects with id, narration, movement_class in ["CAMERA_CUTAWAY", "CHARACTER_ACTION", "STATIC_25D"], scene_id, camera_setup, subject, verb, camera_state, sfx, overlay_label, overlay_arrow, start_prompt, end_prompt).
+{facts_block}
+Plan the story first, then choose a shot count and pacing that fit the narration (allowing longer continuous shots for uninterrupted action and short inserts for quick details).
+Return JSON with keys: "topic", "character_bible" (fixed visual description of recurring character and main prop), "beats" (array of beat objects with id, narration, fact_refs, viewer_goal, opening_composition, motion_needed, intended_duration_sec, cut_reason, continuity_id, visual_identity, movement_class in ["CAMERA_CUTAWAY", "CHARACTER_ACTION", "SECONDARY_MOTION", "STATIC_25D"], camera_preset in ["orbit_right", "orbit_left", "rise_reveal", "slide_right", "slide_left", "pan_right", "pan_left", "dolly_in", "dolly_out", "pedestal_up", "pedestal_down", ""], scene_id, camera_setup, subject, verb, camera_state, sfx, overlay_label, overlay_arrow, start_prompt, end_prompt).
 Rules:
 - Structure: Hook in the first 2 seconds of Beat 1 -> Problem -> Failed Attempts -> Payoff.
-- Route mix: 6 hero animated shots ("CAMERA_CUTAWAY" for H3 Max 3D camera orbits/reveals or "CHARACTER_ACTION" for Kling physical action) and 8 secondary motion shots ("STATIC_25D" for LTX-2.3 subtle 3D motion).
+- Choose each shot's route from what the viewer needs to see (no forced quota; omit any route the story doesn't need):
+  * "CAMERA_CUTAWAY" (H3 Max, <=5s): directed 3D camera move (orbit, slide, rise reveal).
+  * "CHARACTER_ACTION" (Kling 2.6 Pro, <=10s): visible character/object action or physical contact.
+  * "SECONDARY_MOTION" (LTX-2.3, <=4.8s): optional subtle supporting motion.
+  * "STATIC_25D" (local still + overlay): diagrams, measurements, or steady holds.
 - Draft beats ONLY; final merging will be decided in Stage 4 after narration timestamps are recorded.
 - 1 subject + 1 simple verb + 1 camera state per beat.
 - <=30% delta between start_prompt and end_prompt.
 - Ban small readable text, crowds, interlocking gears, and tangled fingers.
-- Keep the complete spoken narration between 150 and 160 English words. This is a hard timing budget for a 60-second short.
+- Keep the complete spoken narration between 150 and 160 English words.
 - Write short, continuous sentences that leave space for the visual payoff.
 """
     else:
+        facts_block = f"\nApproved Fact Sheet (cite claim IDs in each beat's fact_refs):\n{facts_text}\n" if facts_text else ""
         prompt = f"""
-You are a 3D YouTube Shorts director creating a 30-second (8 shots, 3-4s each) English draft beat sheet for:
+You are a 3D YouTube Shorts director creating a 30-second English draft beat sheet for:
 "{topic}"
-
-Return JSON with keys: "topic", "character_bible" (fixed visual description of recurring character and main prop), "beats" (array of 8 beat objects with id, narration, movement_class in ["CAMERA_CUTAWAY", "CHARACTER_ACTION", "SECONDARY_MOTION", "STATIC_25D"], camera_preset in ["orbit_right", "orbit_left", "rise_reveal", "slide_right", "dolly_in", ""], scene_id, camera_setup, subject, verb, camera_state, sfx, overlay_label, overlay_arrow, start_prompt, end_prompt).
+{facts_block}
+Plan the story first, then choose a shot count and pacing that fit the narration (allowing longer continuous shots for uninterrupted action and short inserts for quick details).
+Return JSON with keys: "topic", "character_bible" (fixed visual description of recurring character and main prop), "beats" (array of beat objects with id, narration, fact_refs, viewer_goal, opening_composition, motion_needed, intended_duration_sec, cut_reason, continuity_id, visual_identity, movement_class in ["CAMERA_CUTAWAY", "CHARACTER_ACTION", "SECONDARY_MOTION", "STATIC_25D"], camera_preset in ["orbit_right", "orbit_left", "rise_reveal", "slide_right", "slide_left", "pan_right", "pan_left", "dolly_in", "dolly_out", "pedestal_up", "pedestal_down", ""], scene_id, camera_setup, subject, verb, camera_state, sfx, overlay_label, overlay_arrow, start_prompt, end_prompt).
 Rules:
 - Structure: Hook in the first 2 seconds of Beat 1 -> Problem -> Failed Attempt -> Payoff.
-- Route mix: 4 hero animated shots ("CAMERA_CUTAWAY" for H3 Max 3D camera orbits/reveals or "CHARACTER_ACTION" for Kling physical action) and 4 secondary motion shots ("SECONDARY_MOTION" for LTX-2.3 subtle 3D motion; use "STATIC_25D" only for still diagrams).
+- Choose each shot's route from what the viewer needs to see (no forced quota; omit any route the story doesn't need):
+  * "CAMERA_CUTAWAY" (H3 Max, <=5s): directed 3D camera move (orbit, slide, rise reveal).
+  * "CHARACTER_ACTION" (Kling 2.6 Pro, <=10s): visible character/object action or physical contact.
+  * "SECONDARY_MOTION" (LTX-2.3, <=4.8s): optional subtle supporting motion.
+  * "STATIC_25D" (local still + overlay): diagrams, measurements, or steady holds.
 - Draft beats ONLY; final merging will be decided in Stage 4 after narration timestamps are recorded.
 - 1 subject + 1 simple verb + 1 camera state per beat.
 - <=30% delta between start_prompt and end_prompt.
 - Ban small readable text, crowds, interlocking gears, and tangled fingers.
-- Keep the complete spoken narration between 62 and 70 English words. This is a hard timing budget for a 30-second short.
+- Keep the complete spoken narration between 62 and 70 English words.
 - Write short, continuous sentences that leave space for the visual payoff.
 """
 
@@ -203,14 +217,8 @@ Visual direction:
         beats = plan.get("beats", [])
         animated = sum(1 for b in beats if b.get("movement_class") in ("CAMERA_CUTAWAY", "CHARACTER_ACTION"))
         secondary = sum(1 for b in beats if b.get("movement_class") in ("SECONDARY_MOTION", "STATIC_25D"))
-        print(f"[Planner] {dur:.0f}s route mix: {len(beats)} shots ({animated} hero, {secondary} secondary)")
-        min_shots = 10 if dur >= 55.0 else 6
-        max_hero = 7 if dur >= 55.0 else 5
-        if len(beats) < min_shots or animated > max_hero:
-            raise ValueError(
-                f"Invalid {dur:.0f}s route mix: {len(beats)} shots ({animated} hero, {secondary} secondary). "
-                f"Expected >={min_shots} shots with at most {max_hero} hero shots."
-            )
+        dur_label = f"{dur:.0f}s" if dur else "script-driven"
+        print(f"[Planner] {dur_label} story-driven mix: {len(beats)} shots ({animated} hero, {secondary} supporting/still)")
     plan["style_mode"] = settings.style_mode
     plan["merge_status"] = "DRAFT_ONLY_PENDING_STAGE4_AUDIO"
     draft_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import subprocess
@@ -16,7 +17,38 @@ from src.gemini_client import GeminiFlashClient
 from src.ledger import hash_payload
 
 
-_H3_PRESETS: dict[str, list[dict[str, float]]] = {
+LTX_VIDEO_CONFIG = {
+    "width": 720,
+    "height": 1280,
+    "num_frames": 121,
+    "fps": 25,
+    "usd_per_megapixel": 0.0018,
+}
+
+
+def estimate_ltx_cost_usd(cfg: dict[str, Any] | None = None) -> float:
+    """Compute LTX-2.3 cost from the exact dimensions and frame count sent in the request."""
+    c = cfg or LTX_VIDEO_CONFIG
+    megapixels = (c["width"] * c["height"] * c["num_frames"]) / 1_000_000.0
+    return round(megapixels * c["usd_per_megapixel"], 4)
+
+
+_H3_FREE_PRESETS: dict[str, str] = {
+    "slide_right": "truck_right",
+    "truck_right": "truck_right",
+    "slide_left": "truck_left",
+    "truck_left": "truck_left",
+    "pan_right": "pan_right",
+    "pan_left": "pan_left",
+    "dolly_in": "dolly_in",
+    "dolly_out": "dolly_out",
+    "pedestal_up": "pedestal_up",
+    "pedestal_down": "pedestal_down",
+    "tilt_up": "tilt_up",
+    "tilt_down": "tilt_down",
+}
+
+_H3_TRAJECTORIES: dict[str, list[dict[str, float]]] = {
     "orbit_right": [
         {"time": 0.0, "azimuth": 0.0, "elevation": 5.0, "distance": 1.0},
         {"time": 1.0, "azimuth": 90.0, "elevation": 10.0, "distance": 0.95},
@@ -29,58 +61,113 @@ _H3_PRESETS: dict[str, list[dict[str, float]]] = {
         {"time": 0.0, "azimuth": 0.0, "elevation": -10.0, "distance": 1.1},
         {"time": 1.0, "azimuth": 25.0, "elevation": 25.0, "distance": 0.85},
     ],
-    "slide_right": [
-        {"time": 0.0, "azimuth": -25.0, "elevation": 0.0, "distance": 1.0},
-        {"time": 1.0, "azimuth": 25.0, "elevation": 0.0, "distance": 1.0},
-    ],
-    "dolly_in": [
-        {"time": 0.0, "azimuth": 0.0, "elevation": 5.0, "distance": 1.15},
-        {"time": 1.0, "azimuth": 0.0, "elevation": 5.0, "distance": 0.75},
-    ],
 }
 
 
-def _h3_camera_trajectory(beat: dict[str, Any]) -> list[dict[str, float]]:
-    preset = (beat.get("camera_preset") or "").strip().lower()
-    if preset in _H3_PRESETS:
-        return _H3_PRESETS[preset]
-    state = (beat.get("camera_state") or "").lower()
-    if "left" in state:
-        return _H3_PRESETS["orbit_left"]
-    if "rise" in state or "reveal" in state or "tilt" in state:
-        return _H3_PRESETS["rise_reveal"]
-    if "slide" in state or "pan" in state:
-        return _H3_PRESETS["slide_right"]
-    if "dolly" in state or "zoom" in state or "push" in state:
-        return _H3_PRESETS["dolly_in"]
-    return _H3_PRESETS["orbit_right"]
+def build_h3_camera_params(beat: dict[str, Any]) -> dict[str, Any]:
+    """Map explicit planner camera_preset to H3 Max free_camera_preset or camera_trajectory; fail on ambiguous moves."""
+    bid = beat.get("id", "?")
+    raw = (beat.get("camera_preset") or "").strip().lower()
+    if raw in _H3_FREE_PRESETS:
+        return {"free_camera_preset": _H3_FREE_PRESETS[raw]}
+    if raw in _H3_TRAJECTORIES:
+        return {"camera_trajectory": _H3_TRAJECTORIES[raw]}
+    raise ValueError(
+        f"Beat {bid}: unsupported or missing camera_preset '{beat.get('camera_preset', '')}'. "
+        f"Allowed: {sorted(list(_H3_FREE_PRESETS.keys()) + list(_H3_TRAJECTORIES.keys()))}"
+    )
 
 
-def dry_run_video_routes(plan: dict[str, Any], settings: Settings) -> dict[str, Any]:
-    """Print each shot's route, billed settings, and estimated cost (with retries) without API calls."""
-    base_total = 0.0
-    max_total = 0.0
+VALID_ROUTES = {"CAMERA_CUTAWAY", "CHARACTER_ACTION", "SECONDARY_MOTION", "STATIC_25D"}
+
+
+def dry_run_video_routes(
+    plan: dict[str, Any], settings: Settings, committed_usd: float = 0.0
+) -> dict[str, Any]:
+    """Validate routes/durations and print keyframes + video subtotal + full run estimate without API calls."""
+    beats = plan.get("beats", [])
+    if not beats:
+        raise ValueError("Plan has no beats to route (empty plan rejected).")
+
+    video_base = 0.0
+    video_max = 0.0
+    kf_base = 0.0
     rows: list[dict[str, Any]] = []
-    print("\n=== DRY-RUN ROUTE & COST PREVIEW ===")
-    for beat in plan.get("beats", []):
-        bid = beat["id"]
-        mclass = beat.get("movement_class", "STATIC_25D")
+    ltx_cost = estimate_ltx_cost_usd()
+    ltx_max_sec = round(LTX_VIDEO_CONFIG["num_frames"] / LTX_VIDEO_CONFIG["fps"], 2)
+    ltx_billed = (
+        f"{LTX_VIDEO_CONFIG['width']}x{LTX_VIDEO_CONFIG['height']} "
+        f"{LTX_VIDEO_CONFIG['num_frames']}f@{LTX_VIDEO_CONFIG['fps']}fps"
+    )
+    print("\n=== DRY-RUN FAL COST ESTIMATE ===")
+    for i, beat in enumerate(beats):
+        bid = beat.get("id", i + 1)
+        mclass = beat.get("movement_class")
+        if mclass not in VALID_ROUTES:
+            raise ValueError(
+                f"Beat {bid}: unknown movement_class '{mclass}'. Allowed: {sorted(VALID_ROUTES)}"
+            )
+        shot_dur = float(beat.get("duration_sec") or beat.get("intended_duration_sec") or 0.0)
+        kf_cost = settings.cost_flux_1k if i == 0 else settings.cost_gemini_edit
+        kf_base += kf_cost
+
         if mclass == "STATIC_25D":
             route, billed, cost = "local_25d", "0s (local FFmpeg)", 0.0
         elif mclass == "CAMERA_CUTAWAY":
-            route, billed, cost = settings.h3_max_video_model, "5s @ 768P", settings.cost_h3_max_5s
+            if shot_dur > 15.0:
+                raise ValueError(f"Beat {bid}: CAMERA_CUTAWAY duration {shot_dur:.2f}s exceeds H3 Max 15.0s clip.")
+            req_dur = max(5, math.ceil(shot_dur))
+            cam_params = build_h3_camera_params(beat)
+            cam_desc = cam_params.get("free_camera_preset") or f"traj({beat.get('camera_preset')})"
+            cost = round(req_dur * (settings.cost_h3_max_5s / 5.0), 4)
+            route, billed = settings.h3_max_video_model, f"{req_dur}s @ 768P ({cam_desc})"
         elif mclass == "CHARACTER_ACTION":
-            dur = 10 if float(beat.get("duration_sec", 4.0)) > 5.5 else 5
+            if shot_dur > 10.0:
+                raise ValueError(f"Beat {bid}: CHARACTER_ACTION duration {shot_dur:.2f}s exceeds Kling 10.0s clip.")
+            dur = 10 if shot_dur > 5.0 else 5
             route, billed, cost = settings.kling_video_model, f"{dur}s silent", dur * settings.cost_kling_silent_per_sec
-        else:
-            route, billed, cost = settings.ltx_video_model, "5s @ LTX", settings.cost_ltx_5s
+        else:  # SECONDARY_MOTION
+            if shot_dur > ltx_max_sec:
+                raise ValueError(f"Beat {bid}: SECONDARY_MOTION duration {shot_dur:.2f}s exceeds LTX {ltx_max_sec:.2f}s clip.")
+            route, billed, cost = settings.ltx_video_model, ltx_billed, ltx_cost
+
         worst = cost * (1 + settings.max_video_retries)
-        base_total += cost
-        max_total += worst
+        video_base += cost
+        video_max += worst
         rows.append({"id": bid, "class": mclass, "route": route, "billed": billed, "est_usd": cost, "max_usd": worst})
-        print(f"Beat {bid:2d} | {mclass:16s} | {route:42s} | {billed:15s} | est=${cost:.2f} (max=${worst:.2f})")
-    print(f"VIDEO TOTAL: est=${base_total:.2f} | worst-case w/ retries=${max_total:.2f}\n")
-    return {"base_total_usd": round(base_total, 2), "max_total_usd": round(max_total, 2), "rows": rows}
+        print(f"Beat {bid:2d} | {mclass:16s} | {route:38s} | {billed:26s} | est=${cost:.4f} (max=${worst:.4f})")
+
+    kf_max = kf_base * (1 + settings.max_image_retries)
+    full_base = committed_usd + kf_base + video_base
+    full_max = committed_usd + kf_max + video_max
+    print(f"KEYFRAME SUBTOTAL       : est=${kf_base:.4f} | max w/ retries=${kf_max:.4f}")
+    print(f"FAL VIDEO SUBTOTAL      : est=${video_base:.4f} | max w/ retries=${video_max:.4f}")
+    print(f"ALREADY COMMITTED       : ${committed_usd:.4f}")
+    print(f"FULL RUN ESTIMATE       : est=${full_base:.4f} | worst-case=${full_max:.4f} (cap=${settings.max_run_cost_usd:.2f})\n")
+    return {
+        "keyframe_base_usd": round(kf_base, 4),
+        "keyframe_max_usd": round(kf_max, 4),
+        "video_base_usd": round(video_base, 4),
+        "video_max_usd": round(video_max, 4),
+        "committed_usd": round(committed_usd, 4),
+        "base_total_usd": round(full_base, 4),
+        "max_total_usd": round(full_max, 4),
+        "rows": rows,
+    }
+
+
+def validate_and_price_plan(
+    plan: dict[str, Any], settings: Settings, ledger: Any = None
+) -> dict[str, Any]:
+    """Validate all routes/durations/camera moves and check full worst-case cost against max_run_cost_usd."""
+    committed = ledger.committed_usd() if ledger is not None else 0.0
+    summary = dry_run_video_routes(plan, settings, committed_usd=committed)
+    if summary["max_total_usd"] > settings.max_run_cost_usd:
+        raise ValueError(
+            f"Full run worst-case cost ${summary['max_total_usd']:.2f} exceeds "
+            f"MAX_RUN_COST_USD=${settings.max_run_cost_usd:.2f}. Revise the plan before generating visuals."
+        )
+    return summary
 
 
 def probe_video(video_path: Path) -> dict[str, Any]:
@@ -171,6 +258,7 @@ def route_and_generate_videos(
     run_dir: Path,
 ) -> dict[str, Any]:
     """Generate H3 Max / Kling 2.6 Pro / LTX-2.3 clips, probe dimensions, and run 5-frame initial QA."""
+    validate_and_price_plan(plan, settings)
     clips_dir = run_dir / "clips"
     qa_dir = run_dir / "qa_strips"
     clips_dir.mkdir(parents=True, exist_ok=True)
@@ -193,16 +281,17 @@ def route_and_generate_videos(
         passed = False
         for attempt in range(settings.max_video_retries + 1):
             if mclass == "CAMERA_CUTAWAY":
-                req_dur = 5
-                est_usd = settings.cost_h3_max_5s
+                req_dur = max(5, math.ceil(float(beat.get("duration_sec", 5.0))))
+                est_usd = round(req_dur * (settings.cost_h3_max_5s / 5.0), 4)
                 model_id = settings.h3_max_video_model
+                cam_params = build_h3_camera_params(beat)
                 payload: dict[str, Any] = {
                     "prompt": f"{beat.get('verb', '')}, {beat.get('camera_state', '')}. {settings.style_wrapper}",
                     "image_url": file_to_data_uri(start_path),
                     "duration": req_dur,
                     "resolution": "768P",
-                    "camera_trajectory": _h3_camera_trajectory(beat),
                     "prompt_expansion_mode": "disabled",
+                    **cam_params,
                 }
                 req_hash = hash_payload({"model": model_id, "payload": payload})[:8]
                 clip_path = clips_dir / f"beat_{bid}_h3max_{req_hash}_try{attempt}.mp4"
@@ -221,7 +310,7 @@ def route_and_generate_videos(
 
             elif mclass == "CHARACTER_ACTION":
                 # Kling 2.6 Pro only accepts "5" or "10" and exposes no seed parameter.
-                req_dur_str = "10" if beat["duration_sec"] > 5.5 else "5"
+                req_dur_str = "10" if float(beat["duration_sec"]) > 5.0 else "5"
                 req_dur = int(req_dur_str)
                 est_usd = req_dur * settings.cost_kling_silent_per_sec
                 model_id = settings.kling_video_model
@@ -247,13 +336,16 @@ def route_and_generate_videos(
                 beat["billed_video_sec"] = beat.get("billed_video_sec", 0.0) + req_dur
 
             else:
-                # SECONDARY_MOTION -> LTX-2.3 22B for real motion in every frame.
-                req_dur = 5
-                est_usd = settings.cost_ltx_5s
+                # SECONDARY_MOTION -> LTX-2.3 22B using single LTX_VIDEO_CONFIG source of truth.
+                req_dur = round(LTX_VIDEO_CONFIG["num_frames"] / LTX_VIDEO_CONFIG["fps"], 2)
+                est_usd = estimate_ltx_cost_usd()
                 model_id = settings.ltx_video_model
                 payload = {
                     "prompt": f"Smooth subtle 3D camera motion: {beat.get('camera_state', '')}. {settings.style_wrapper}",
                     "image_url": file_to_data_uri(start_path),
+                    "video_size": {"width": LTX_VIDEO_CONFIG["width"], "height": LTX_VIDEO_CONFIG["height"]},
+                    "num_frames": LTX_VIDEO_CONFIG["num_frames"],
+                    "fps": LTX_VIDEO_CONFIG["fps"],
                 }
                 req_hash = hash_payload({"model": model_id, "payload": payload})[:8]
                 clip_path = clips_dir / f"beat_{bid}_ltx_{req_hash}_try{attempt}.mp4"
@@ -265,7 +357,7 @@ def route_and_generate_videos(
                         payload=payload,
                         estimated_usd=est_usd,
                         billed_seconds=float(req_dur),
-                        billed_units=f"{req_dur}s @ LTX",
+                        billed_units=f"{LTX_VIDEO_CONFIG['width']}x{LTX_VIDEO_CONFIG['height']} {LTX_VIDEO_CONFIG['num_frames']}f@{LTX_VIDEO_CONFIG['fps']}fps",
                     )
                     download_file(res["video"]["url"], clip_path)
                 beat["billed_video_sec"] = beat.get("billed_video_sec", 0.0) + req_dur
@@ -274,12 +366,13 @@ def route_and_generate_videos(
             probe = probe_video(clip_path)
             beat["probed_video"] = probe
 
-            # Stage 9: 5-frame initial filmstrip visual screen
+            # Stage 9: 5-frame initial filmstrip visual screen keyed by actual clip content hash
+            clip_hash = hashlib.sha256(clip_path.read_bytes()).hexdigest()[:12]
             strip_path = extract_5_frame_filmstrip(
-                clip_path, qa_dir / f"beat_{bid}_try{attempt}_5strip.jpg", probe["duration_sec"]
+                clip_path, qa_dir / f"beat_{bid}_{clip_hash}_5strip.jpg", probe["duration_sec"]
             )
             qa = gemini.generate_json(
-                step_key=f"beat_{bid}_5frame_qa_try{attempt}",
+                step_key=f"beat_{bid}_{clip_hash}_5frame_qa",
                 stage="Stage 9: 5-Frame Filmstrip Initial Screen",
                 prompt=(
                     f"This 5-frame strip shows a generated 3D clip for: '{beat.get('narration', '')}'. "

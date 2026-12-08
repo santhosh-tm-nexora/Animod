@@ -100,6 +100,28 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ass_path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def _resolve_overlay_window(
+    beat: dict[str, Any], dur: float, words: list[dict[str, Any]]
+) -> tuple[float, float]:
+    """Resolve shot-relative [start, end] window for an overlay from explicit times or a spoken cue."""
+    b_start = float(beat.get("start_sec", 0.0))
+    b_end = b_start + dur
+    ov_start = beat.get("overlay_start_sec")
+    ov_end = beat.get("overlay_end_sec")
+
+    if ov_start is None and beat.get("overlay_cue"):
+        cue = str(beat["overlay_cue"]).strip().lower()
+        for w in words:
+            w_start = float(w.get("start_sec", 0.0))
+            if b_start <= w_start <= b_end and cue in str(w.get("word", "")).lower():
+                ov_start = round(max(0.0, w_start - b_start), 3)
+                break
+
+    s = max(0.0, float(ov_start)) if ov_start is not None else 0.0
+    e = min(dur, float(ov_end)) if ov_end is not None else dur
+    return s, max(e, s + 0.1)
+
+
 def _render_25d_segment(
     *,
     image_path: Path,
@@ -107,28 +129,39 @@ def _render_25d_segment(
     overlay_png: Path | None,
     out_mp4: Path,
     settings: Settings,
+    still_motion: str = "hold",
+    overlay_window: tuple[float, float] = (0.0, 999.0),
 ) -> None:
     frames = max(int(round(duration_sec * settings.target_fps)), 15)
-    # Smooth cinematic Ken Burns push/pull + gentle linear pan (no oscillatory shake).
-    beat_idx = int(out_mp4.stem.split("_")[-1])
-    if beat_idx % 2 == 0:
-        zoom = f"1.0+0.12*(on/{frames})"
+    motion = (still_motion or "hold").strip().lower()
+    if motion in ("push", "pull", "pan_left", "pan_right"):
+        if motion == "pull":
+            zoom = f"1.12-0.12*(on/{frames})"
+        elif motion == "push":
+            zoom = f"1.0+0.12*(on/{frames})"
+        else:
+            zoom = "1.08"
+        pan_dir = -1 if motion == "pan_left" else (1 if motion == "pan_right" else 0)
+        vf = (
+            f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,"
+            f"zoompan=z='{zoom}':"
+            f"x='iw/2-(iw/zoom/2)+{pan_dir}*24*(on/{frames}-0.5)':"
+            f"y='ih/2-(ih/zoom/2)':"
+            f"d={frames}:s={settings.target_width}x{settings.target_height}:fps={settings.target_fps}"
+        )
     else:
-        zoom = f"1.12-0.12*(on/{frames})"
-    pan_dir = 1 if beat_idx % 2 == 0 else -1
-    vf = (
-        f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,"
-        f"zoompan=z='{zoom}':"
-        f"x='iw/2-(iw/zoom/2)+{pan_dir}*24*(on/{frames}-0.5)':"
-        f"y='ih/2-(ih/zoom/2)':"
-        f"d={frames}:s={settings.target_width}x{settings.target_height}:fps={settings.target_fps}"
-    )
+        # Default: steady hold for diagrams and fallback stills
+        vf = (
+            f"scale={settings.target_width}:{settings.target_height}:force_original_aspect_ratio=increase,"
+            f"crop={settings.target_width}:{settings.target_height},fps={settings.target_fps}"
+        )
     cmd = ["ffmpeg", "-y", "-loop", "1", "-i", str(image_path)]
     if overlay_png is not None:
+        ov_s, ov_e = overlay_window
         cmd += ["-loop", "1", "-i", str(overlay_png)]
         cmd += [
             "-filter_complex",
-            f"[0:v]{vf}[bg];[bg][1:v]overlay=0:0:shortest=1[out]",
+            f"[0:v]{vf}[bg];[bg][1:v]overlay=0:0:shortest=1:enable='between(t,{ov_s:.3f},{ov_e:.3f})'[out]",
             "-map",
             "[out]",
         ]
@@ -156,6 +189,7 @@ def _trim_and_scale_video_segment(
     overlay_png: Path | None,
     out_mp4: Path,
     settings: Settings,
+    overlay_window: tuple[float, float] = (0.0, 999.0),
 ) -> None:
     vf = (
         f"scale={settings.target_width}:{settings.target_height}:force_original_aspect_ratio=increase,"
@@ -164,10 +198,11 @@ def _trim_and_scale_video_segment(
     )
     cmd = ["ffmpeg", "-y", "-i", str(raw_video)]
     if overlay_png is not None:
+        ov_s, ov_e = overlay_window
         cmd += ["-loop", "1", "-i", str(overlay_png)]
         cmd += [
             "-filter_complex",
-            f"[0:v]{vf}[bg];[bg][1:v]overlay=0:0:shortest=1[out]",
+            f"[0:v]{vf}[bg];[bg][1:v]overlay=0:0:shortest=1:enable='between(t,{ov_s:.3f},{ov_e:.3f})'[out]",
             "-map",
             "[out]",
         ]
@@ -202,6 +237,8 @@ def render_final_short(
     segments: list[Path] = []
     usable_ai_video_sec = 0.0
     usable_25d_sec = 0.0
+    words_file = run_dir / "word_timings.json"
+    word_timings = json.loads(words_file.read_text(encoding="utf-8")) if words_file.exists() else []
 
     beats = plan["beats"]
     for index, beat in enumerate(beats):
@@ -223,6 +260,7 @@ def render_final_short(
             height=settings.target_height,
         )
 
+        ov_window = _resolve_overlay_window(beat, dur, word_timings)
         seg_path = seg_dir / f"seg_{bid}.mp4"
         if beat.get("raw_video_path") and beat.get("video_status") not in ("LOCAL_25D_PLANNED", "SKIPPED_FAL_25D"):
             _trim_and_scale_video_segment(
@@ -231,6 +269,7 @@ def render_final_short(
                 overlay_png=ov_png,
                 out_mp4=seg_path,
                 settings=settings,
+                overlay_window=ov_window,
             )
             usable_ai_video_sec += dur
         else:
@@ -240,6 +279,8 @@ def render_final_short(
                 overlay_png=ov_png,
                 out_mp4=seg_path,
                 settings=settings,
+                still_motion=beat.get("still_motion", "hold"),
+                overlay_window=ov_window,
             )
             usable_25d_sec += dur
         segments.append(seg_path)
@@ -305,8 +346,9 @@ def render_final_short(
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     total_final = round(usable_ai_video_sec + usable_25d_sec, 3)
-    if plan.get("phase") != "phase0_micro_test" and total_final > 0:
-        target = float(plan.get("target_duration_sec", 30.0))
+    raw_target = plan.get("target_duration_sec")
+    if plan.get("phase") != "phase0_micro_test" and raw_target is not None and float(raw_target) > 0 and total_final > 0:
+        target = float(raw_target)
         factor = target / total_final
         retimed = run_dir / "final_retimed.mp4"
         retime_cmd = [
