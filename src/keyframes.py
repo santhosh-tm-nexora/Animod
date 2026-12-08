@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,15 @@ def generate_and_qa_keyframes(
         identity = beat.get("continuity_id")
         anchor_key = ("identity", identity) if identity else ("scene", scene_id)
         cached_anchor = anchor_cache.get(anchor_key) or _find_anchor_sheet(scene_id)
-        kf_hash = hash_payload({"prompt": beat.get("start_prompt", ""), "anchor": str(cached_anchor or "")})[:8]
+        anchor_digest = (
+            hashlib.sha256(cached_anchor.read_bytes()).hexdigest()[:12]
+            if cached_anchor is not None and cached_anchor.exists()
+            else ""
+        )
+        img_model = settings.gemini_image_edit_model if cached_anchor is not None else settings.flux_image_model
+        kf_hash = hash_payload(
+            {"prompt": beat.get("start_prompt", ""), "model": img_model, "anchor_sha": anchor_digest}
+        )[:8]
         start_path = kf_dir / f"beat_{bid}_{kf_hash}_start.png"
 
         # 1. Start frame: reuse local anchor sheet or prior scene anchor via Gemini Edit, else FLUX 3

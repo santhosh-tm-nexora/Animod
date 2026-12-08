@@ -108,9 +108,11 @@ def dry_run_video_routes(
                 f"Beat {bid}: unknown movement_class '{mclass}'. Allowed: {sorted(VALID_ROUTES)}"
             )
         shot_dur = float(beat.get("duration_sec") or beat.get("intended_duration_sec") or 0.0)
-        kf_cost = settings.cost_flux_1k if i == 0 else settings.cost_gemini_edit
+        kf_exists = bool(beat.get("start_frame_path") and Path(beat["start_frame_path"]).exists())
+        kf_cost = 0.0 if kf_exists else (settings.cost_flux_1k if i == 0 else settings.cost_gemini_edit)
         kf_base += kf_cost
 
+        vid_exists = bool(beat.get("raw_video_path") and Path(beat["raw_video_path"]).exists())
         if mclass == "STATIC_25D":
             route, billed, cost = "local_25d", "0s (local FFmpeg)", 0.0
         elif mclass == "CAMERA_CUTAWAY":
@@ -119,17 +121,19 @@ def dry_run_video_routes(
             req_dur = max(5, math.ceil(shot_dur))
             cam_params = build_h3_camera_params(beat)
             cam_desc = cam_params.get("free_camera_preset") or f"traj({beat.get('camera_preset')})"
-            cost = round(req_dur * (settings.cost_h3_max_5s / 5.0), 4)
+            cost = 0.0 if vid_exists else round(req_dur * (settings.cost_h3_max_5s / 5.0), 4)
             route, billed = settings.h3_max_video_model, f"{req_dur}s @ 768P ({cam_desc})"
         elif mclass == "CHARACTER_ACTION":
             if shot_dur > 10.0:
                 raise ValueError(f"Beat {bid}: CHARACTER_ACTION duration {shot_dur:.2f}s exceeds Kling 10.0s clip.")
             dur = 10 if shot_dur > 5.0 else 5
-            route, billed, cost = settings.kling_video_model, f"{dur}s silent", dur * settings.cost_kling_silent_per_sec
+            cost = 0.0 if vid_exists else dur * settings.cost_kling_silent_per_sec
+            route, billed = settings.kling_video_model, f"{dur}s silent"
         else:  # SECONDARY_MOTION
             if shot_dur > ltx_max_sec:
                 raise ValueError(f"Beat {bid}: SECONDARY_MOTION duration {shot_dur:.2f}s exceeds LTX {ltx_max_sec:.2f}s clip.")
-            route, billed, cost = settings.ltx_video_model, ltx_billed, ltx_cost
+            cost = 0.0 if vid_exists else ltx_cost
+            route, billed = settings.ltx_video_model, ltx_billed
 
         worst = cost * (1 + settings.max_video_retries)
         video_base += cost

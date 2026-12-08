@@ -117,15 +117,30 @@ def generate_draft_plan(
     """Stages 1-2: Produce draft beat-sheet JSON (final 5s merge happens in Stage 4)."""
     draft_path = run_dir / "draft_plan.json"
     if draft_path.exists():
-        return json.loads(draft_path.read_text(encoding="utf-8"))
+        saved_draft = json.loads(draft_path.read_text(encoding="utf-8"))
+        if saved_draft.get("topic") and saved_draft["topic"].strip() != topic.strip():
+            raise ValueError(
+                f"Run {run_dir.name} already belongs to topic '{saved_draft['topic']}'. "
+                "Use a new --run-id for a different topic."
+            )
+        return saved_draft
 
     dur = 10.0 if phase0 else (float(target_duration_sec) if target_duration_sec and target_duration_sec > 0 else None)
     if phase0:
         prompt = build_phase0_draft(topic, settings)["prompt"]
-    elif dur is not None and dur >= 55.0:
+    else:
         facts_block = f"\nApproved Fact Sheet (cite claim IDs in each beat's fact_refs):\n{facts_text}\n" if facts_text else ""
+        if dur is None:
+            dur_desc = "a story-driven (natural runtime, typically 30-50s)"
+            word_rule = "Write as many English words as the story naturally needs (typically 65-120 words)."
+        else:
+            min_w = max(25, int(dur * 2.1))
+            max_w = max(min_w + 10, int(dur * 2.6))
+            dur_desc = f"a {dur:.0f}-second"
+            word_rule = f"Keep the complete spoken narration between {min_w} and {max_w} English words for a {dur:.0f}-second short."
+
         prompt = f"""
-You are a 3D YouTube Shorts director creating a 60-second English draft beat sheet for:
+You are a 3D YouTube Shorts director creating {dur_desc} English draft beat sheet for:
 "{topic}"
 {facts_block}
 Plan the story first, then choose a shot count and pacing that fit the narration (allowing longer continuous shots for uninterrupted action and short inserts for quick details).
@@ -133,7 +148,7 @@ Return JSON with keys: "topic", "character_bible" (fixed visual description of r
 Rules:
 - Structure: Hook in the first 2 seconds of Beat 1 -> Problem -> Failed Attempts -> Payoff.
 - Choose each shot's route from what the viewer needs to see (no forced quota; omit any route the story doesn't need):
-  * "CAMERA_CUTAWAY" (H3 Max, <=5s): directed 3D camera move (orbit, slide, rise reveal).
+  * "CAMERA_CUTAWAY" (H3 Max, 5-15s): directed 3D camera move (orbit, slide, rise reveal).
   * "CHARACTER_ACTION" (Kling 2.6 Pro, <=10s): visible character/object action or physical contact.
   * "SECONDARY_MOTION" (LTX-2.3, <=4.8s): optional subtle supporting motion.
   * "STATIC_25D" (local still + overlay): diagrams, measurements, or steady holds.
@@ -141,29 +156,7 @@ Rules:
 - 1 subject + 1 simple verb + 1 camera state per beat.
 - <=30% delta between start_prompt and end_prompt.
 - Ban small readable text, crowds, interlocking gears, and tangled fingers.
-- Keep the complete spoken narration between 150 and 160 English words.
-- Write short, continuous sentences that leave space for the visual payoff.
-"""
-    else:
-        facts_block = f"\nApproved Fact Sheet (cite claim IDs in each beat's fact_refs):\n{facts_text}\n" if facts_text else ""
-        prompt = f"""
-You are a 3D YouTube Shorts director creating a 30-second English draft beat sheet for:
-"{topic}"
-{facts_block}
-Plan the story first, then choose a shot count and pacing that fit the narration (allowing longer continuous shots for uninterrupted action and short inserts for quick details).
-Return JSON with keys: "topic", "character_bible" (fixed visual description of recurring character and main prop), "beats" (array of beat objects with id, narration, fact_refs, viewer_goal, opening_composition, motion_needed, intended_duration_sec, cut_reason, continuity_id, visual_identity, movement_class in ["CAMERA_CUTAWAY", "CHARACTER_ACTION", "SECONDARY_MOTION", "STATIC_25D"], camera_preset in ["orbit_right", "orbit_left", "rise_reveal", "slide_right", "slide_left", "pan_right", "pan_left", "dolly_in", "dolly_out", "pedestal_up", "pedestal_down", ""], scene_id, camera_setup, subject, verb, camera_state, sfx, overlay_label, overlay_arrow, start_prompt, end_prompt).
-Rules:
-- Structure: Hook in the first 2 seconds of Beat 1 -> Problem -> Failed Attempt -> Payoff.
-- Choose each shot's route from what the viewer needs to see (no forced quota; omit any route the story doesn't need):
-  * "CAMERA_CUTAWAY" (H3 Max, <=5s): directed 3D camera move (orbit, slide, rise reveal).
-  * "CHARACTER_ACTION" (Kling 2.6 Pro, <=10s): visible character/object action or physical contact.
-  * "SECONDARY_MOTION" (LTX-2.3, <=4.8s): optional subtle supporting motion.
-  * "STATIC_25D" (local still + overlay): diagrams, measurements, or steady holds.
-- Draft beats ONLY; final merging will be decided in Stage 4 after narration timestamps are recorded.
-- 1 subject + 1 simple verb + 1 camera state per beat.
-- <=30% delta between start_prompt and end_prompt.
-- Ban small readable text, crowds, interlocking gears, and tangled fingers.
-- Keep the complete spoken narration between 62 and 70 English words.
+- {word_rule}
 - Write short, continuous sentences that leave space for the visual payoff.
 """
 

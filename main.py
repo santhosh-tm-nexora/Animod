@@ -110,7 +110,7 @@ def _execute_pipeline(
         draft_plan=draft_plan, settings=settings, ledger=ledger, run_dir=run_dir
     )
     if dry_run:
-        dry_run_video_routes(final_plan, settings, committed_usd=ledger.committed_usd())
+        validate_and_price_plan(final_plan, settings, ledger=ledger)
         return
     if review_script:
         print(f"Narration review: {final_plan['total_audio_sec']:.2f}s")
@@ -144,6 +144,8 @@ def _execute_pipeline(
     print("[11] Trimming clips, rendering overlays/captions, and exporting 1080x1920 MP4...")
     render_stats = render_final_short(plan=final_plan, settings=settings, run_dir=run_dir)
     export_probe = probe_video(Path(render_stats["final_mp4"]))
+    if export_probe["width"] != settings.target_width or export_probe["height"] != settings.target_height or export_probe["duration_sec"] <= 0:
+        raise RuntimeError(f"Exported MP4 failed format check: {export_probe}")
     print(f"Verified export: {export_probe['width']}x{export_probe['height']}, {export_probe['duration_sec']:.2f}s")
 
     summary = {
