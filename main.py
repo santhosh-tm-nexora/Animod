@@ -13,6 +13,7 @@ from src.audio import generate_audio_and_finalize_beats
 from src.cloner import (
     analyze_shots_with_gemini,
     assemble_cloned_video,
+    build_side_by_side_comparison,
     dry_run_clone_cost,
     generate_clone_keyframes,
     generate_clone_videos,
@@ -196,6 +197,9 @@ def _execute_clone_pipeline(
     keep_audio: bool,
     pilot: bool = False,
     plan_only: bool = False,
+    approve: bool = False,
+    compare_right: str = "",
+    narration_script: str = "",
 ) -> None:
     if "manuoutput18mb.mp4" in str(source_video).lower():
         sys.exit("ERROR: Forbidden reference video: manuoutput18mb.mp4 must NEVER be read or used in Clone Mode.")
@@ -226,6 +230,7 @@ def _execute_clone_pipeline(
         if pilot and pilot_manifest is not None:
             src = pilot_manifest["source_video"]
             val = pilot_manifest["source_edit"]["validation"]
+            trs = pilot_manifest["source_edit"].get("transitions", [])
             gp = pilot_manifest["generation_plan"]
             cs = gp["cost_summary_usd"]
             print(
@@ -233,7 +238,7 @@ def _execute_clone_pipeline(
                 f"frames={src['total_frames']} | duration={src['duration_sec']:.3f}s"
             )
             print(
-                f"source_edit: {val['segment_count']} contiguous segments validated "
+                f"source_edit: {val['segment_count']} contiguous segments, {len(trs)} detected real transition(s) "
                 f"(gaps={len(val['gaps'])}, overlaps={len(val['overlaps'])})"
             )
             for take in gp["takes"]:
@@ -248,8 +253,8 @@ def _execute_clone_pipeline(
             print(
                 f"Estimated total: ${cs['total_est_usd']:.4f} "
                 f"(Veo {cs['total_veo_duration_sec']}s=${cs['veo_subtotal_usd']:.2f} + "
-                f"Nano Banana 3 stills=${cs['nano_banana_stills_subtotal_usd']:.3f} + input; "
-                f"cap=${cs['cap_usd']:.2f})"
+                f"Nano Banana 3 stills={cs['nano_banana_stills_count']} "
+                f"(${cs['nano_banana_stills_subtotal_usd']:.3f} + input); cap=${cs['cap_usd']:.2f})"
             )
             print(f"Paid calls executed: {pilot_manifest['paid_calls_executed']}")
             print(f"Pilot manifest saved: {pilot_manifest_path}")
@@ -259,18 +264,18 @@ def _execute_clone_pipeline(
         manifest = ingest_and_segment_video(
             source_video=source_video, run_dir=run_dir, scene_threshold=scene_threshold
         )
-        print(f"Detected {len(manifest['shots'])} shot(s) -> {run_dir / 'clone_manifest.json'}")
+        print(f"Detected {len(manifest['shots'])} take(s) -> {run_dir / 'clone_manifest.json'}")
         return
 
-    from src.vertex_client import VertexClient
+    from src.vertex_client import VertexClient, google_exposure_usd
 
     settings = Settings()
-    missing = settings.validate_keys(require_gemini=True, require_fal=False, require_elevenlabs=False)
+    need_elevenlabs = bool(narration_script and keep_audio)
+    missing = settings.validate_keys(clone_mode=True, require_elevenlabs=need_elevenlabs)
     if missing:
         sys.exit(f"ERROR: Missing required API keys in .env: {', '.join(missing)}")
 
-    ledger = CostLedger(run_dir, max_run_cost_usd=settings.max_google_run_cost_usd)
-    gemini = GeminiFlashClient(settings, ledger)
+    ledger = CostLedger(run_dir, max_run_cost_usd=settings.max_run_cost_usd)
     vertex_client = VertexClient(settings, ledger)
     veo = VeoClient(settings, ledger, use_vertex=True)
 
@@ -285,50 +290,118 @@ def _execute_clone_pipeline(
         )
         print(f"Scoped pilot to {len(manifest['shots'])} shot(s): {[s['test_id'] for s in manifest['shots']]}")
     else:
-        print(f"[Clone 1] Ingesting & segmenting {source_video} -> {run_dir}")
+        print(f"[Clone 1] Detecting real transitions & camera-journey takes in {source_video} -> {run_dir}")
         manifest = ingest_and_segment_video(
             source_video=source_video, run_dir=run_dir, scene_threshold=scene_threshold
         )
-        print(f"Detected {len(manifest['shots'])} shot(s) ({manifest['width']}x{manifest['height']}, {manifest['duration_sec']:.2f}s)")
+        print(f"Detected {len(manifest['shots'])} take(s) ({manifest['width']}x{manifest['height']}, {manifest['duration_sec']:.2f}s)")
 
-        print("[Clone 2] Analyzing World Bible & per-shot motion with Gemini Vision...")
+        print("[Clone 2] Analyzing World Bible & per-shot motion via Vertex ADC vision...")
         manifest = analyze_shots_with_gemini(
-            manifest=manifest, style_key=style_key, gemini=gemini, run_dir=run_dir
+            manifest=manifest, style_key=style_key, gemini=vertex_client, run_dir=run_dir, settings=settings
         )
 
     est = dry_run_clone_cost(manifest, settings)
     if dry_run:
         return
-    if ledger.committed_usd() + est["total_est_usd"] > settings.max_google_run_cost_usd:
+    if google_exposure_usd(ledger) + est["total_est_usd"] > settings.max_google_run_cost_usd:
         sys.exit(
-            f"ABORTED: Estimated clone cost (${est['total_est_usd']:.2f}) exceeds "
+            f"ABORTED: Estimated Google clone cost (${est['total_est_usd']:.2f}) exceeds "
             f"MAX_GOOGLE_RUN_COST_USD (${settings.max_google_run_cost_usd:.2f})."
         )
 
-    print("[Clone 3] Generating canonical character anchor & Nano Banana 3 keyframes (Vertex AI global)...")
+    print("[Clone 3] Generating original-derived anchor & Nano Banana 3 keyframes (Vertex AI global)...")
     manifest = generate_clone_keyframes(
         manifest=manifest,
         backend="vertex",
         settings=settings,
-        gemini=gemini,
+        gemini=vertex_client,
         run_dir=run_dir,
         vertex_client=vertex_client,
     )
 
-    print("[Clone 4] Generating Veo 3.1 Fast shot videos & 5-frame comparison QA (Vertex AI us-central1)...")
+    # Approval gate after keyframes + estimate (required before any Veo spend in pilot mode)
+    if pilot:
+        print("\n=== KEYFRAME REVIEW & VEO APPROVAL GATE ===")
+        if manifest.get("character_anchor_path"):
+            print(f"  Anchor   : {manifest['character_anchor_path']}")
+        for s in manifest["shots"]:
+            print(
+                f"  {s.get('test_id', s['id'])}: start_kf={s.get('clone_start')} "
+                f"[{s.get('keyframe_qa_status', 'UNKNOWN')}] | Veo {s.get('veo_duration_sec', 4)}s"
+            )
+        print(f"  Remaining Veo estimate: ${est['vid_est_usd']:.4f} (Google cap=${settings.max_google_run_cost_usd:.2f})")
+        if not approve:
+            confirmed = False
+            if sys.stdin.isatty():
+                reply = input("Type 'approve' to proceed with Veo spend (or press Enter to pause for review): ")
+                confirmed = reply.strip().lower() in {"approve", "y", "yes"}
+            if not confirmed:
+                print(
+                    "\n[PAUSED BEFORE VEO SPEND] Review the keyframes above, then approve Veo execution with:\n"
+                    f'  python main.py clone --input "{source_video}" --pilot --run-id {run_id} --approve'
+                )
+                return
+
+    print("[Clone 4] Generating Veo 3.1 Fast shot videos & retained-window QA (Vertex AI us-central1)...")
     manifest = generate_clone_videos(
         manifest=manifest,
         backend="vertex",
         settings=settings,
-        gemini=gemini,
+        gemini=vertex_client,
         veo=veo,
         run_dir=run_dir,
+        vertex_client=vertex_client,
     )
 
-    print("[Clone 5] Retiming shots, concatenating, and muxing audio...")
+    compare_right_path = Path(compare_right) if compare_right else None
+    print("[Clone 5] Applying in-point trim, validating 0.90-1.10x retime, and assembling silent video...")
     out = assemble_cloned_video(
-        manifest=manifest, run_dir=run_dir, side_by_side=side_by_side, keep_audio=keep_audio
+        manifest=manifest,
+        run_dir=run_dir,
+        side_by_side=(side_by_side and not need_elevenlabs),
+        keep_audio=False,
+        compare_right_video=None if need_elevenlabs else compare_right_path,
     )
+
+    if need_elevenlabs:
+        from src.clone_audio import assemble_clone_with_narration, build_pacing_guide, generate_clone_narration
+
+        script_text = narration_script
+        if len(narration_script) <= 260 and "\n" not in narration_script:
+            script_path = Path(narration_script)
+            if script_path.is_file():
+                script_text = script_path.read_text(encoding="utf-8")
+        pacing_guide = build_pacing_guide(manifest["shots"])
+        nar_meta = generate_clone_narration(
+            script_text=script_text,
+            settings=settings,
+            ledger=ledger,
+            run_dir=run_dir,
+            pacing_guide=pacing_guide,
+        )
+        narrated_mp4 = run_dir / "cloned_output.mp4"
+        audio_out = assemble_clone_with_narration(
+            clip_paths=[Path(p) for p in out["clip_paths"]],
+            cuts=pacing_guide["cuts"],
+            narration_mp3=Path(nar_meta["audio_path"]),
+            word_timings_path=Path(nar_meta["word_timings_path"]),
+            out_mp4=narrated_mp4,
+            run_dir=run_dir,
+            ass_path=Path(nar_meta["ass_path"]),
+            segment_timings=nar_meta.get("segment_timings"),
+        )
+        out["cloned_mp4"] = audio_out["out_mp4"]
+        out["ass_path"] = audio_out["ass_path"]
+
+        if side_by_side or compare_right_path is not None:
+            sbs_info = build_side_by_side_comparison(
+                manifest=manifest,
+                run_dir=run_dir,
+                right_panel_video=compare_right_path or Path(out["cloned_mp4"]),
+            )
+            out.update(sbs_info)
+
     print(f"\nCloned MP4      : {out['cloned_mp4']}")
     if "comparison_mp4" in out:
         print(f"Comparison MP4  : {out['comparison_mp4']}")
@@ -399,9 +472,12 @@ def main() -> None:
     p_clone.add_argument("--scene-threshold", type=float, default=0.30, help="FFmpeg scene cut threshold (0.15-0.50)")
     p_clone.add_argument("--pilot", action="store_true", help="Scope Clone Mode to the 3-shot tornado pilot (T3, T5, T8)")
     p_clone.add_argument("--plan-only", action="store_true", help="Zero-spend local planning: probe source, extract exact reference PNGs, and build manifest")
+    p_clone.add_argument("--approve", action="store_true", help="Approve Veo 3.1 Fast spend after reviewing pilot manifest and keyframes")
     p_clone.add_argument("--dry-run", action="store_true", help="Segment and analyze shots, then print Nano Banana 3 + Veo 3.1 Fast cost estimate")
-    p_clone.add_argument("--side-by-side", action="store_true", help="Also render ORIGINAL | AI CLONE side-by-side comparison MP4")
-    p_clone.add_argument("--no-audio", action="store_true", help="Do not mux source audio into cloned output")
+    p_clone.add_argument("--side-by-side", action="store_true", help="Also render ORIGINAL (MATCHED) | AI CLONE side-by-side comparison MP4")
+    p_clone.add_argument("--compare-right", default="", help="Optional comparison-only right-panel MP4 path for side-by-side (never a generation input)")
+    p_clone.add_argument("--narration-script", default="", help="Optional ElevenLabs narration script text or file path for Clone Mode")
+    p_clone.add_argument("--no-audio", action="store_true", help="Keep Clone Mode output silent (no ElevenLabs narration)")
 
     args = parser.parse_args()
     settings = Settings()
@@ -477,6 +553,9 @@ def main() -> None:
             keep_audio=not args.no_audio,
             pilot=args.pilot,
             plan_only=args.plan_only,
+            approve=args.approve,
+            compare_right=args.compare_right,
+            narration_script=args.narration_script,
         )
 
 

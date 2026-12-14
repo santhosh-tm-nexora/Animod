@@ -1,4 +1,4 @@
-"""Video Cloning Pipeline: Scene Segmentation -> Vertex AI Analysis -> Nano Banana 3 -> Veo 3.1 Fast -> Assembly."""
+"""Video Cloning Pipeline: Real Transition Analysis -> Pilot/Journey Planning -> Vertex Nano Banana 3 -> Veo 3.1 Fast -> QA & Assembly."""
 
 from __future__ import annotations
 
@@ -9,15 +9,18 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from src.config import STYLE_WRAPPERS, Settings
-from src.gemini_client import GeminiFlashClient
 from src.ledger import CostLedger
-from src.veo_client import VeoClient, snap_veo_duration
-from src.video_router import extract_5_frame_filmstrip, probe_video
+from src.veo_client import VeoClient, choose_veo_duration_bucket, snap_veo_duration, validate_retime_ratio
+from src.vertex_client import google_exposure_usd
+from src.video_router import probe_video
 
 _SCENE_PTS_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
+_FRAME_HDR_RE = re.compile(r"frame:\s*(\d+)\s+pts:\s*\d+\s+pts_time:\s*([0-9]+(?:\.[0-9]+)?)")
+_SCENE_SCORE_RE = re.compile(r"lavfi\.scene_score=([0-9]+(?:\.[0-9]+)?)")
 _FORBIDDEN_REF_NAMES = ("manuoutput18mb.mp4",)
 
 VALID_TRANSITION_TYPES = ("hard_cut", "dissolve", "wipe", "continuous_move")
@@ -25,7 +28,22 @@ RETIME_CAP_MIN = 0.90
 RETIME_CAP_MAX = 1.10
 VEO_COST_PER_SEC_USD = 0.08
 NANO_BANANA_3_1K_COST_USD = 0.034
+NANO_BANANA_IMAGE_INPUT_USD = 0.002
 CLONE_MAX_COST_CAP_USD = 6.00
+ACTION_CUE_TOLERANCE_SEC = 0.3
+
+PILOT_WORLD_BIBLE: dict[str, Any] = {
+    "main_subject": (
+        "Man with a beard wearing a white and blue striped polo shirt, blue jeans, and red-and-white sneakers"
+    ),
+    "recurring_props": "Clear glass bottle with real brand label; red-covered dining table",
+    "environment": (
+        "Green suburban lawn and suburban neighborhood houses under a dark tornado funnel sky; "
+        "blue dining room interior with red-covered table"
+    ),
+    "anchor_source_test_id": "T3",
+    "anchor_role": "original_derived_character_anchor",
+}
 
 PILOT_SHOT_SPECS: list[dict[str, Any]] = [
     {
@@ -34,18 +52,24 @@ PILOT_SHOT_SPECS: list[dict[str, Any]] = [
         "start_sec": 8.45,
         "end_sec": 10.40,
         "veo_duration_sec": 4,
-        "transition_in": "hard_cut",
-        "transition_out": "hard_cut",
+        "has_main_character": True,
         "use_end_frame": False,
-        "camera_motion": "Smooth upward tilt revealing the full height of the tornado funnel and storm cloud base",
+        "camera_motion": (
+            "One continuous shot, no cuts: starts near overhead framing the man on the suburban lawn, "
+            "then tilts upward smoothly from the figure to the suburban houses and towering tornado funnel."
+        ),
         "action_prompt": (
-            "Continuous upward camera tilt from ground-level foreground toward a towering rotating tornado funnel "
-            "under dark storm clouds, with swirling dust and debris rising around the vortex."
+            "One continuous shot, no cuts. Starts near overhead looking down at the bearded man in a white and blue "
+            "striped polo shirt, blue jeans, and red-and-white sneakers standing on the green suburban lawn, then "
+            "tilts smoothly upward past the suburban neighborhood houses to reveal the rotating tornado funnel in "
+            "the storm sky above."
         ),
         "start_frame_edit_prompt": (
             "Re-render Image 1 in photorealistic live-action cinema style. "
-            "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, reconstructing the underlying scene. "
-            "Preserve exact camera angle, framing, horizon, and object positions."
+            "Image 2 is the canonical character identity anchor: preserve that exact man (beard, white and blue "
+            "striped polo shirt, blue jeans, red-and-white sneakers). Remove all burned-in captions, subtitles, "
+            "emojis, and text overlays cleanly, reconstructing the underlying suburban lawn and scene. "
+            "Preserve exact near-overhead camera angle, figure pose, and spatial composition."
         ),
     },
     {
@@ -54,18 +78,24 @@ PILOT_SHOT_SPECS: list[dict[str, Any]] = [
         "start_sec": 15.62,
         "end_sec": 17.73,
         "veo_duration_sec": 4,
-        "transition_in": "hard_cut",
-        "transition_out": "hard_cut",
+        "has_main_character": True,
         "use_end_frame": False,
-        "camera_motion": "Steady medium close-up tracking the bottle vortex demonstration",
+        "camera_motion": (
+            "One continuous shot, no cuts: tracks the clear glass bottle with real brand label as it tips, lifts, "
+            "and rotates across the suburban lawn in the exact screen direction of the reference."
+        ),
         "action_prompt": (
-            "Medium close-up of a clear bottle vortex demonstration with swirling liquid/air funnel inside, "
-            "realistic glass/plastic reflections, and natural hand/prop motion."
+            "One continuous shot, no cuts. Focused on the clear glass bottle with a real brand label: the glass "
+            "bottle tips over, lifts upward off the ground, and rotates continuously as it flies over the green "
+            "suburban lawn in the exact screen direction of the original window, while keeping the bearded man in the "
+            "white and blue striped polo shirt, blue jeans, and red-and-white sneakers consistent in frame."
         ),
         "start_frame_edit_prompt": (
             "Re-render Image 1 in photorealistic live-action cinema style. "
-            "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, reconstructing the underlying scene. "
-            "Preserve exact bottle placement, hand/prop pose, camera angle, and spatial layout."
+            "Image 2 is the canonical character identity anchor: preserve that exact man (beard, white and blue "
+            "striped polo shirt, blue jeans, red-and-white sneakers) wherever visible, and preserve the clear glass "
+            "bottle with a real brand label on the suburban lawn. Remove all burned-in captions, subtitles, emojis, "
+            "and text overlays cleanly, reconstructing the underlying scene. Preserve exact camera angle and object placement."
         ),
     },
     {
@@ -74,19 +104,39 @@ PILOT_SHOT_SPECS: list[dict[str, Any]] = [
         "start_sec": 24.20,
         "end_sec": 25.90,
         "veo_duration_sec": 6,
-        "transition_in": "continuous_move",
-        "transition_out": "hard_cut",
+        "has_main_character": True,
         "use_end_frame": False,
-        "camera_motion": "Continuous push-in transition from stormy exterior into sheltered interior space",
+        "camera_motion": (
+            "One continuous shot, no cuts: exterior camera move approaching the suburban house and passing into/revealing "
+            "the blue dining room with the red-covered table."
+        ),
         "action_prompt": (
-            "Continuous camera push-in transitioning from a stormy exterior into a sheltered interior room, "
-            "with realistic lighting shift from dark overcast storm light to warm interior ambient light."
+            "One continuous shot, no cuts. Exterior camera move advancing toward the suburban house and seamlessly "
+            "revealing the blue dining room interior with the red-covered dining table and the bearded man in the "
+            "white and blue striped polo shirt, blue jeans, and red-and-white sneakers."
         ),
         "start_frame_edit_prompt": (
             "Re-render Image 1 in photorealistic live-action cinema style. "
-            "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, reconstructing the underlying scene. "
-            "Preserve exact doorway/window framing, camera angle, and exterior-to-interior spatial layout."
+            "Image 2 is the canonical character identity anchor: preserve that exact man (beard, white and blue "
+            "striped polo shirt, blue jeans, red-and-white sneakers). Remove all burned-in captions, subtitles, "
+            "emojis, and text overlays cleanly, reconstructing the underlying exterior/interior architecture. "
+            "Preserve exact framing, blue dining room walls, red-covered table, and spatial layout."
         ),
+        "matched_views_fallback": {
+            "description": (
+                "If one continuous Veo take cannot cleanly connect the exterior move and blue dining room reveal in QA, "
+                "plan two matched views joined by a window/wall transition in assembly."
+            ),
+            "view_a_prompt": (
+                "One continuous shot, no cuts. Exterior camera move advancing along the suburban house exterior "
+                "toward the wall/window transition under storm daylight."
+            ),
+            "view_b_prompt": (
+                "One continuous shot, no cuts. Reveal inside the blue dining room showing the red-covered table and "
+                "the bearded man in a white and blue striped polo shirt, blue jeans, and red-and-white sneakers."
+            ),
+            "assembly_transition": "wipe",
+        },
     },
 ]
 
@@ -130,7 +180,7 @@ def _extract_frame(video_path: Path, timestamp_sec: float, out_path: Path) -> Pa
 
 
 def _extract_frame_by_index(video_path: Path, frame_idx: int, out_path: Path) -> Path:
-    """Extract an exact zero-based frame index as a lossless PNG."""
+    """Extract an exact zero-based decoded frame index as a lossless PNG."""
     _validate_source_video_path(video_path)
     if frame_idx < 0:
         raise ValueError(f"frame_idx must be >= 0, got {frame_idx}")
@@ -147,6 +197,61 @@ def _extract_frame_by_index(video_path: Path, frame_idx: int, out_path: Path) ->
     if not out_path.exists():
         raise RuntimeError(f"Failed to extract frame {frame_idx} from {video_path} to {out_path}")
     return out_path
+
+
+def _extract_strip_by_frames(
+    video_path: Path,
+    frame_indices: list[int],
+    out_strip: Path,
+    prefix: str = "_strip",
+) -> Path:
+    """Extract exact zero-based frame indices and stitch them horizontally into out_strip."""
+    _validate_source_video_path(video_path)
+    tmp_dir = out_strip.parent / "_tmp_strip"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    imgs: list[Image.Image] = []
+    for idx, f_idx in enumerate(frame_indices):
+        fp = tmp_dir / f"{prefix}_{idx}_f{f_idx:06d}.png"
+        if not fp.exists():
+            _extract_frame_by_index(video_path, f_idx, fp)
+        with Image.open(fp) as im:
+            imgs.append(im.convert("RGB"))
+    w0, h0 = imgs[0].size
+    canvas = Image.new("RGB", (w0 * len(imgs), h0))
+    for i_im, im in enumerate(imgs):
+        canvas.paste(im, (i_im * w0, 0))
+    out_strip.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_strip)
+    return out_strip
+
+
+def _extract_strip_window(
+    video_path: Path,
+    start_sec: float,
+    end_sec: float,
+    out_strip: Path,
+    num_frames: int = 5,
+    prefix: str = "win",
+) -> Path:
+    """Extract evenly spaced frames within [start_sec, end_sec] and stitch horizontally."""
+    dur = max(0.05, end_sec - start_sec)
+    tmp_dir = out_strip.parent / "_tmp_strip"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    imgs: list[Image.Image] = []
+    for idx in range(num_frames):
+        frac = 0.0 if num_frames == 1 else idx / (num_frames - 1)
+        ts = min(end_sec, start_sec + dur * (0.04 + 0.92 * frac))
+        fp = tmp_dir / f"{prefix}_{idx}.png"
+        _extract_frame(video_path, ts, fp)
+        with Image.open(fp) as im:
+            imgs.append(im.convert("RGB"))
+    w0, h0 = imgs[0].size
+    canvas = Image.new("RGB", (w0 * len(imgs), h0))
+    for i_im, im in enumerate(imgs):
+        canvas.paste(im, (i_im * w0, 0))
+    out_strip.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_strip)
+    return out_strip
 
 
 def probe_video_exact(video_path: Path) -> dict[str, Any]:
@@ -193,8 +298,306 @@ def _frame_to_sec(frame_idx: int, fps_num: int, fps_den: int) -> float:
     return round(frame_idx * fps_den / fps_num, 6)
 
 
-def validate_source_edit(segments: list[dict[str, Any]], total_frames: int) -> dict[str, Any]:
-    """Validate zero-based half-open [start, end) frame ranges for gaps, overlaps, and transition types."""
+def choose_veo_duration(target_dur: float, model_id: str = "veo-3.1-fast-generate-001") -> int:
+    """Choose a 4/6/8s Veo duration using src.veo_client.choose_veo_duration_bucket (0.90-1.10x tolerance)."""
+    info = choose_veo_duration_bucket(target_dur, model_id, min_ratio=RETIME_CAP_MIN, max_ratio=RETIME_CAP_MAX)
+    return int(info["bucket_sec"])
+
+
+def compute_retime_check(source_window_dur: float, target_edit_dur: float) -> dict[str, Any]:
+    """Compute retained_source_dur / target_edit_dur via src.veo_client.validate_retime_ratio without silent clamping."""
+    res = validate_retime_ratio(
+        source_window_dur,
+        target_edit_dur,
+        min_ratio=RETIME_CAP_MIN,
+        max_ratio=RETIME_CAP_MAX,
+    )
+    return {
+        "retained_source_dur_sec": res["retained_source_dur"],
+        "target_edit_dur_sec": res["target_edit_dur"],
+        "retime_ratio": res["retime_ratio"],
+        "retime_cap": [RETIME_CAP_MIN, RETIME_CAP_MAX],
+        "within_cap": res["within_cap"],
+        "status": "OK" if res["within_cap"] else "FAIL_OUTSIDE_RETIME_CAP",
+    }
+
+
+def _decode_frames_rgb_small(
+    video_path: Path,
+    frame_indices: list[int],
+    size: tuple[int, int] = (90, 160),
+) -> dict[int, np.ndarray]:
+    """Decode specific frame indices downscaled for fast transition/in-point comparison."""
+    if not frame_indices:
+        return {}
+    uniq = sorted(set(max(0, int(f)) for f in frame_indices))
+    expr = "+".join(f"eq(n\\,{f})" for f in uniq)
+    w, h = size
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(video_path),
+        "-vf", f"select='{expr}',scale={w}:{h}",
+        "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, check=False)
+    frame_bytes = w * h * 3
+    raw = proc.stdout
+    out: dict[int, np.ndarray] = {}
+    for i, f_idx in enumerate(uniq):
+        offset = i * frame_bytes
+        if offset + frame_bytes <= len(raw):
+            arr = np.frombuffer(raw[offset:offset + frame_bytes], dtype=np.uint8).reshape((h, w, 3))
+            out[f_idx] = arr.astype(np.float32)
+    return out
+
+
+def _collect_scene_scores(video_path: Path, total_frames: int, fps: float = 30.0) -> list[tuple[int, float, float]]:
+    """Collect per-frame (frame_idx, pts_time, scene_score) via FFmpeg without invented cuts."""
+    cmd = [
+        "ffmpeg", "-i", str(video_path),
+        "-vf", "select='gte(scene,0)',metadata=mode=print",
+        "-f", "null", "-",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    scores: list[tuple[int, float, float]] = []
+    cur_frame: int | None = None
+    cur_pts: float = 0.0
+    for line in proc.stderr.splitlines():
+        m_hdr = _FRAME_HDR_RE.search(line)
+        if m_hdr:
+            cur_frame = int(m_hdr.group(1))
+            cur_pts = float(m_hdr.group(2))
+            continue
+        m_sc = _SCENE_SCORE_RE.search(line)
+        if m_sc and cur_frame is not None:
+            scores.append((cur_frame, cur_pts, float(m_sc.group(1))))
+            cur_frame = None
+
+    if scores:
+        return scores
+
+    # Fallback: showinfo on lower scene threshold
+    cmd_fb = [
+        "ffmpeg", "-i", str(video_path),
+        "-vf", "select='gt(scene,0.10)',showinfo",
+        "-f", "null", "-",
+    ]
+    proc_fb = subprocess.run(cmd_fb, capture_output=True, text=True, check=False)
+    fb_scores: list[tuple[int, float, float]] = []
+    eff_fps = fps if fps > 0 else 30.0
+    for line in proc_fb.stderr.splitlines():
+        m_pts = _SCENE_PTS_RE.search(line)
+        if m_pts:
+            ts = float(m_pts.group(1))
+            idx = min(total_frames - 1, max(0, int(round(ts * eff_fps))))
+            fb_scores.append((idx, ts, 0.25))
+    return fb_scores
+
+
+def _classify_transition_cluster(
+    video_path: Path,
+    cluster: list[tuple[int, float, float]],
+    total_frames: int,
+    fps_num: int,
+    fps_den: int,
+) -> dict[str, Any]:
+    """Classify a scene-score cluster into hard_cut, dissolve (with overlap range), wipe, or continuous_move."""
+    c_start = cluster[0][0]
+    c_end = cluster[-1][0] + 1  # half-open [c_start, c_end)
+    peak_score = max(s for _, _, s in cluster)
+    before_f = max(0, c_start - 2)
+    after_f = min(total_frames - 1, c_end + 1)
+
+    sample_ids = list(range(before_f, min(total_frames, after_f + 1)))
+    frames = _decode_frames_rgb_small(video_path, sample_ids)
+
+    mean_lumas = {
+        idx: float(np.mean(arr)) for idx, arr in frames.items()
+    }
+    dark_fracs = {
+        idx: float(np.mean(np.mean(arr, axis=2) < 28.0)) for idx, arr in frames.items()
+    }
+
+    baseline_luma = max(1.0, (mean_lumas.get(before_f, 100.0) + mean_lumas.get(after_f, 100.0)) / 2.0)
+    interior_ids = [idx for idx in range(c_start, c_end) if idx in frames]
+    min_interior_luma = min((mean_lumas[i] for i in interior_ids), default=baseline_luma)
+    max_dark_frac = max((dark_fracs[i] for i in interior_ids), default=0.0)
+
+    # Check linear-blend dissolve signature if multi-frame cluster and endpoints decoded
+    dissolve_score = 999.0
+    if len(cluster) >= 2 and before_f in frames and after_f in frames:
+        a = frames[before_f]
+        b = frames[after_f]
+        ab_diff = float(np.mean(np.abs(b - a))) + 1e-5
+        residuals: list[float] = []
+        n_span = max(1, after_f - before_f)
+        for idx in interior_ids:
+            alpha = (idx - before_f) / n_span
+            blend = (1.0 - alpha) * a + alpha * b
+            residuals.append(float(np.mean(np.abs(frames[idx] - blend))) / ab_diff)
+        if residuals:
+            dissolve_score = float(np.mean(residuals))
+
+    # Wipe check: debris/dark dip OR spatial wipe progression across multi-frame cluster
+    is_dark_wipe = (min_interior_luma < 0.55 * baseline_luma) or (max_dark_frac >= 0.45)
+
+    # Directional spatial wipe check (columns/rows transition across frames)
+    is_spatial_wipe = False
+    if len(interior_ids) >= 2 and before_f in frames and after_f in frames:
+        a = frames[before_f]
+        b = frames[after_f]
+        col_progress: list[float] = []
+        for idx in interior_ids:
+            err_a = np.mean(np.abs(frames[idx] - a), axis=(0, 2))
+            err_b = np.mean(np.abs(frames[idx] - b), axis=(0, 2))
+            b_closer_frac = float(np.mean(err_b < err_a))
+            col_progress.append(b_closer_frac)
+        if len(col_progress) >= 2 and (col_progress[-1] - col_progress[0]) > 0.25 and dissolve_score > 0.45:
+            is_spatial_wipe = True
+
+    if is_dark_wipe or is_spatial_wipe:
+        t_type = "wipe"
+    elif len(cluster) >= 2 and dissolve_score <= 0.48:
+        t_type = "dissolve"
+    elif len(cluster) == 1 and peak_score >= 0.28:
+        t_type = "hard_cut"
+    elif len(cluster) >= 2 and peak_score < 0.22:
+        t_type = "continuous_move"
+    else:
+        t_type = "hard_cut" if peak_score >= 0.25 else "continuous_move"
+
+    entry: dict[str, Any] = {
+        "transition_type": t_type,
+        "frame_range": [c_start, c_end],
+        "split_frame": (c_start + c_end) // 2 if t_type in ("dissolve", "wipe") else c_start,
+        "start_sec": _frame_to_sec(c_start, fps_num, fps_den),
+        "end_sec": _frame_to_sec(c_end, fps_num, fps_den),
+        "peak_scene_score": round(peak_score, 4),
+    }
+    if t_type == "dissolve":
+        entry["overlap_frame_range"] = [c_start, c_end]
+        entry["overlap_duration_sec"] = round((c_end - c_start) * fps_den / fps_num, 4)
+        entry["dissolve_blend_residual"] = round(dissolve_score, 4)
+    elif t_type == "wipe":
+        entry["transition_frame_range"] = [c_start, c_end]
+        entry["wipe_style"] = "debris_dark_wipe" if is_dark_wipe else "directional_wipe"
+    return entry
+
+
+def detect_real_transitions(
+    video_path: Path,
+    probe: dict[str, Any],
+) -> dict[str, Any]:
+    """Detect real edit transitions (hard_cut, dissolve with overlap range, wipe, continuous_move) without fake cuts."""
+    _validate_source_video_path(video_path)
+    total_frames = int(probe["total_frames"])
+    fps_num = int(probe["fps_num"])
+    fps_den = int(probe["fps_den"])
+
+    raw_scores = _collect_scene_scores(video_path, total_frames, fps=fps_num / fps_den)
+    # Candidate frames where scene score indicates a potential cut, wipe, or dissolve
+    candidates = [
+        (f_idx, pts, sc)
+        for f_idx, pts, sc in raw_scores
+        if 3 <= f_idx < (total_frames - 3) and sc >= 0.06
+    ]
+
+    clusters: list[list[tuple[int, float, float]]] = []
+    for item in candidates:
+        if not clusters or (item[0] - clusters[-1][-1][0]) > 2:
+            clusters.append([item])
+        else:
+            clusters[-1].append(item)
+
+    transitions: list[dict[str, Any]] = []
+    for cl in clusters:
+        peak = max(sc for _, _, sc in cl)
+        # Ignore minor motion ripples unless multi-frame cluster or sharp cut spike
+        if len(cl) == 1 and peak < 0.24:
+            continue
+        if len(cl) >= 2 and peak < 0.08:
+            continue
+        tr = _classify_transition_cluster(video_path, cl, total_frames, fps_num, fps_den)
+        transitions.append(tr)
+
+    # Only edit-boundary transitions (hard_cut, dissolve, wipe) split source_edit segments;
+    # continuous_move stays recorded as motion/transition metadata without inventing fake cuts.
+    edit_boundaries = [
+        tr for tr in transitions
+        if tr["transition_type"] in ("hard_cut", "dissolve", "wipe")
+        and 0 < tr["split_frame"] < total_frames
+    ]
+
+    # Deduplicate boundaries closer than 6 frames, preferring higher-confidence edit boundary
+    deduped: list[dict[str, Any]] = []
+    for tr in sorted(edit_boundaries, key=lambda x: x["split_frame"]):
+        if deduped and (tr["split_frame"] - deduped[-1]["split_frame"]) < 6:
+            if tr["peak_scene_score"] > deduped[-1]["peak_scene_score"]:
+                deduped[-1] = tr
+        else:
+            deduped.append(tr)
+
+    segments: list[dict[str, Any]] = []
+    cursor = 0
+    prev_tr_in = "hard_cut"
+    for idx, tr in enumerate(deduped, start=1):
+        sf = cursor
+        ef = int(tr["split_frame"])
+        seg: dict[str, Any] = {
+            "segment_id": f"seg_{idx:03d}",
+            "start_frame": sf,
+            "end_frame": ef,
+            "frame_count": ef - sf,
+            "start_sec": _frame_to_sec(sf, fps_num, fps_den),
+            "end_sec": _frame_to_sec(ef, fps_num, fps_den),
+            "transition_in": prev_tr_in,
+            "transition_out": tr["transition_type"],
+        }
+        if tr["transition_type"] == "dissolve":
+            seg["overlap_out_frame_range"] = tr["overlap_frame_range"]
+        elif tr["transition_type"] == "wipe":
+            seg["wipe_out_frame_range"] = tr["transition_frame_range"]
+        segments.append(seg)
+        cursor = ef
+        prev_tr_in = tr["transition_type"]
+
+    if cursor < total_frames:
+        segments.append(
+            {
+                "segment_id": f"seg_{len(segments) + 1:03d}",
+                "start_frame": cursor,
+                "end_frame": total_frames,
+                "frame_count": total_frames - cursor,
+                "start_sec": _frame_to_sec(cursor, fps_num, fps_den),
+                "end_sec": _frame_to_sec(total_frames, fps_num, fps_den),
+                "transition_in": prev_tr_in,
+                "transition_out": "hard_cut",
+            }
+        )
+
+    # Tag internal continuous_move transitions onto the segments that contain them
+    continuous_moves = [tr for tr in transitions if tr["transition_type"] == "continuous_move"]
+    for seg in segments:
+        sf, ef = seg["start_frame"], seg["end_frame"]
+        inside = [
+            cm for cm in continuous_moves
+            if sf <= cm["frame_range"][0] and cm["frame_range"][1] <= ef
+        ]
+        if inside:
+            seg["internal_continuous_moves"] = inside
+
+    return {
+        "segments": segments,
+        "transitions": transitions,
+        "raw_scene_score_count": len(raw_scores),
+    }
+
+
+def validate_source_edit(
+    segments: list[dict[str, Any]],
+    total_frames: int,
+    transitions: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Validate zero-based half-open [start, end) frame ranges for gaps, overlaps, and transition metadata."""
     if not segments:
         raise ValueError("source_edit must contain at least one segment")
     if total_frames <= 0:
@@ -235,6 +638,12 @@ def validate_source_edit(segments: list[dict[str, Any]], total_frames: int) -> d
     if gaps or overlaps:
         raise ValueError(f"source_edit validation failed: gaps={gaps}, overlaps={overlaps}")
 
+    for tr in transitions or []:
+        if tr.get("transition_type") == "dissolve":
+            ov = tr.get("overlap_frame_range")
+            if not isinstance(ov, list) or len(ov) != 2 or int(ov[0]) >= int(ov[1]):
+                raise ValueError(f"Dissolve transition missing valid overlap_frame_range: {tr}")
+
     return {
         "valid": True,
         "half_open_convention": "[start_frame, end_frame)",
@@ -252,7 +661,7 @@ def plan_pilot_clone(
     run_dir: Path,
     style_key: str = "clone_photoreal",
 ) -> dict[str, Any]:
-    """Zero-spend `--plan-only` pilot planner: probe source, extract exact reference PNGs, build pilot manifest."""
+    """Zero-spend `--plan-only` pilot planner: real transition detection, exact ref PNGs, and pilot manifest."""
     _validate_source_video_path(source_video)
     if not source_video.exists():
         raise FileNotFoundError(f"Source video not found: {source_video}")
@@ -265,97 +674,74 @@ def plan_pilot_clone(
     timebase = probe["r_frame_rate"]
     style_desc = STYLE_WRAPPERS.get(style_key, STYLE_WRAPPERS["clone_photoreal"])
 
-    # Build contiguous zero-based half-open [start_frame, end_frame) source_edit partitioning [0, total_frames)
-    pilot_windows: list[tuple[int, int, dict[str, Any]]] = []
-    for spec in PILOT_SHOT_SPECS:
-        sf = _sec_to_frame(spec["start_sec"], fps_num, fps_den, total_frames)
-        ef = _sec_to_frame(spec["end_sec"], fps_num, fps_den, total_frames)
-        if ef <= sf:
-            raise ValueError(f"Pilot {spec['test_id']} produced empty frame range [{sf}, {ef})")
-        pilot_windows.append((sf, ef, spec))
+    # 1. Honest source_edit from real transitions (NO invented cuts at 8.45s or 15.62s)
+    detected = detect_real_transitions(source_video, probe)
+    segments = detected["segments"]
+    transitions = detected["transitions"]
+    source_edit_validation = validate_source_edit(segments, total_frames, transitions=transitions)
 
-    segments: list[dict[str, Any]] = []
-    cursor = 0
-    seg_idx = 1
-    pilot_segment_map: dict[str, dict[str, Any]] = {}
-
-    for sf, ef, spec in pilot_windows:
-        if sf > cursor:
-            segments.append(
-                {
-                    "segment_id": f"seg_{seg_idx:03d}",
-                    "role": "non_pilot_context",
-                    "pilot_test_id": None,
-                    "start_frame": cursor,
-                    "end_frame": sf,
-                    "frame_count": sf - cursor,
-                    "start_sec": _frame_to_sec(cursor, fps_num, fps_den),
-                    "end_sec": _frame_to_sec(sf, fps_num, fps_den),
-                    "transition_in": "hard_cut",
-                    "transition_out": spec["transition_in"],
-                }
-            )
-            seg_idx += 1
-
-        pilot_seg = {
-            "segment_id": f"seg_{seg_idx:03d}",
-            "role": "pilot_target",
-            "pilot_test_id": spec["test_id"],
-            "label": spec["label"],
-            "start_frame": sf,
-            "end_frame": ef,
-            "frame_count": ef - sf,
-            "start_sec": _frame_to_sec(sf, fps_num, fps_den),
-            "end_sec": _frame_to_sec(ef, fps_num, fps_den),
-            "transition_in": spec["transition_in"],
-            "transition_out": spec["transition_out"],
-        }
-        segments.append(pilot_seg)
-        pilot_segment_map[spec["test_id"]] = pilot_seg
-        seg_idx += 1
-        cursor = ef
-
-    if cursor < total_frames:
-        segments.append(
-            {
-                "segment_id": f"seg_{seg_idx:03d}",
-                "role": "non_pilot_context",
-                "pilot_test_id": None,
-                "start_frame": cursor,
-                "end_frame": total_frames,
-                "frame_count": total_frames - cursor,
-                "start_sec": _frame_to_sec(cursor, fps_num, fps_den),
-                "end_sec": _frame_to_sec(total_frames, fps_num, fps_den),
-                "transition_in": "hard_cut",
-                "transition_out": "hard_cut",
-            }
-        )
-
-    source_edit_validation = validate_source_edit(segments, total_frames)
-
-    # Extract exact reference PNGs and build generation_plan
+    # 2. Extract original-derived character anchor from T3 reference window
     refs_dir = run_dir / "pilot_refs"
     refs_dir.mkdir(parents=True, exist_ok=True)
+    t3_spec = PILOT_SHOT_SPECS[0]
+    t3_sf = _sec_to_frame(t3_spec["start_sec"], fps_num, fps_den, total_frames)
+    t3_ef = _sec_to_frame(t3_spec["end_sec"], fps_num, fps_den, total_frames)
+    anchor_frame_idx = min(total_frames - 1, max(t3_sf, t3_sf + min(8, (t3_ef - t3_sf) // 4)))
+    orig_anchor_png = refs_dir / f"original_character_anchor_f{anchor_frame_idx:06d}.png"
+    if not orig_anchor_png.exists():
+        _extract_frame_by_index(source_video, anchor_frame_idx, orig_anchor_png)
+
+    anchor_edit_prompt = (
+        f"Re-render Image 1 in {style_desc}. "
+        f"Preserve the exact character identity from the original frame: {PILOT_WORLD_BIBLE['main_subject']}. "
+        "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, reconstructing the underlying scene. "
+        "High detail, consistent natural daylight, no text."
+    )
+
+    # 3. Extract exact reference PNGs and build generation_plan for T3, T5, T8
     takes: list[dict[str, Any]] = []
+    pilot_reference_windows: list[dict[str, Any]] = []
     total_veo_sec = 0
     total_veo_cost = 0.0
-    total_still_cost = 0.0
+    still_count_total = 1  # canonical character anchor derived from original frame
+    total_still_cost = NANO_BANANA_3_1K_COST_USD
 
     for spec in PILOT_SHOT_SPECS:
         tid = spec["test_id"]
-        pseg = pilot_segment_map[tid]
-        sf = pseg["start_frame"]
-        ef = pseg["end_frame"]  # half-open: last included frame is ef - 1
+        sf = _sec_to_frame(spec["start_sec"], fps_num, fps_den, total_frames)
+        ef = _sec_to_frame(spec["end_sec"], fps_num, fps_den, total_frames)
+        if ef <= sf:
+            raise ValueError(f"Pilot {tid} produced empty frame range [{sf}, {ef})")
+
         last_included = ef - 1
         mid_frame = sf + (ef - sf) // 2
 
+        overlapping_segs = [
+            s["segment_id"] for s in segments
+            if int(s["start_frame"]) < ef and int(s["end_frame"]) > sf
+        ]
+        overlapping_trs = [
+            tr for tr in transitions
+            if tr["frame_range"][0] < ef and tr["frame_range"][1] > sf
+        ]
+        pilot_reference_windows.append(
+            {
+                "test_id": tid,
+                "label": spec["label"],
+                "ref_window_sec": [spec["start_sec"], spec["end_sec"]],
+                "frame_range": [sf, ef],
+                "overlapping_source_segments": overlapping_segs,
+                "note": "Reference window boundary only (not an edit hard cut unless confirmed in source_edit.transitions).",
+            }
+        )
+
         t_dir = refs_dir / tid
         t_dir.mkdir(parents=True, exist_ok=True)
-
         start_png = t_dir / f"{tid}_start_f{sf:06d}.png"
         mid_png = t_dir / f"{tid}_mid_f{mid_frame:06d}.png"
         end_png = t_dir / f"{tid}_end_f{last_included:06d}.png"
         strip_png = t_dir / f"{tid}_strip.png"
+        dense_strip_png = t_dir / f"{tid}_dense_action_strip.png"
 
         if not start_png.exists():
             _extract_frame_by_index(source_video, sf, start_png)
@@ -364,30 +750,27 @@ def plan_pilot_clone(
         if not end_png.exists():
             _extract_frame_by_index(source_video, last_included, end_png)
 
-        # Build 5-frame chronological strip from exact frame indices
         strip_indices = [
-            min(last_included, sf + int(round((ef - 1 - sf) * frac)))
+            min(last_included, sf + int(round((last_included - sf) * frac)))
             for frac in (0.0, 0.25, 0.50, 0.75, 1.0)
         ]
         if not strip_png.exists():
-            strip_imgs: list[Image.Image] = []
-            for s_idx, f_idx in enumerate(strip_indices):
-                tmp_fp = t_dir / f"_strip_{s_idx}_f{f_idx:06d}.png"
-                _extract_frame_by_index(source_video, f_idx, tmp_fp)
-                with Image.open(tmp_fp) as im:
-                    strip_imgs.append(im.convert("RGB"))
-            w0, h0 = strip_imgs[0].size
-            strip_canvas = Image.new("RGB", (w0 * len(strip_imgs), h0))
-            for i_im, im in enumerate(strip_imgs):
-                strip_canvas.paste(im, (i_im * w0, 0))
-            strip_canvas.save(strip_png)
+            _extract_strip_by_frames(source_video, strip_indices, strip_png, prefix=f"{tid}_5s")
 
-        retained_dur = round(pseg["end_sec"] - pseg["start_sec"], 3)
-        target_edit_dur = retained_dur
-        retime_ratio = round(retained_dur / max(target_edit_dur, 0.001), 4)
-        if not (RETIME_CAP_MIN <= retime_ratio <= RETIME_CAP_MAX):
+        # Dense 7-frame action strip covering the core action cues (~0.25-0.3s spacing)
+        dense_indices = [
+            min(last_included, sf + int(round((last_included - sf) * frac)))
+            for frac in (0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.92)
+        ]
+        if not dense_strip_png.exists():
+            _extract_strip_by_frames(source_video, dense_indices, dense_strip_png, prefix=f"{tid}_dense")
+
+        retained_dur = round((ef - sf) * fps_den / fps_num, 4)
+        target_edit_dur = round(float(spec["end_sec"] - spec["start_sec"]), 4)
+        retime_check = compute_retime_check(retained_dur, target_edit_dur)
+        if not retime_check["within_cap"]:
             raise ValueError(
-                f"Take {tid}: retime_ratio {retime_ratio} outside cap [{RETIME_CAP_MIN}, {RETIME_CAP_MAX}]"
+                f"Take {tid}: retime_ratio {retime_check['retime_ratio']} outside [{RETIME_CAP_MIN}, {RETIME_CAP_MAX}]"
             )
 
         veo_dur = int(spec["veo_duration_sec"])
@@ -399,6 +782,7 @@ def plan_pilot_clone(
 
         total_veo_sec += veo_dur
         total_veo_cost = round(total_veo_cost + veo_cost, 4)
+        still_count_total += still_count
         total_still_cost = round(total_still_cost + still_cost, 4)
 
         ref_frames = [
@@ -429,75 +813,88 @@ def plan_pilot_clone(
                 "source_frame_indices": strip_indices,
                 "remove_burned_in_captions": True,
             },
+            {
+                "role": "dense_action_strip",
+                "path": str(dense_strip_png),
+                "source_frame_indices": dense_indices,
+                "remove_burned_in_captions": True,
+            },
         ]
 
-        takes.append(
-            {
-                "test_id": tid,
-                "label": spec["label"],
-                "source_segment_id": pseg["segment_id"],
-                "ref_window_sec": [spec["start_sec"], spec["end_sec"]],
-                "retained_frame_range": [sf, ef],
-                "retained_source_dur_sec": retained_dur,
-                "target_edit_dur_sec": target_edit_dur,
-                "retime_ratio": retime_ratio,
-                "retime_cap": [RETIME_CAP_MIN, RETIME_CAP_MAX],
-                "retime_within_cap": True,
-                "use_end_frame": bool(spec["use_end_frame"]),
-                "trim_policy": "trim_tail_to_target_edit_dur",
-                "reference_frames": ref_frames,
-                "editable_prompts": {
-                    "style_wrapper": style_desc,
-                    "start_frame_edit_prompt": spec["start_frame_edit_prompt"],
-                    "end_frame_edit_prompt": "" if not spec["use_end_frame"] else spec.get("end_frame_edit_prompt", ""),
-                    "camera_motion": spec["camera_motion"],
-                    "action_prompt": spec["action_prompt"],
-                    "negative_constraints": "no burned-in captions, no subtitles, no text overlays, no watermarks",
+        take_entry: dict[str, Any] = {
+            "test_id": tid,
+            "label": spec["label"],
+            "overlapping_source_segments": overlapping_segs,
+            "overlapping_transitions": overlapping_trs,
+            "ref_window_sec": [spec["start_sec"], spec["end_sec"]],
+            "retained_frame_range": [sf, ef],
+            "retained_source_dur_sec": retained_dur,
+            "target_edit_dur_sec": target_edit_dur,
+            "retime_ratio": retime_check["retime_ratio"],
+            "retime_cap": [RETIME_CAP_MIN, RETIME_CAP_MAX],
+            "retime_within_cap": retime_check["within_cap"],
+            "has_main_character": bool(spec["has_main_character"]),
+            "use_end_frame": bool(spec["use_end_frame"]),
+            "trim_policy": "in_point_search_then_ss_t",
+            "reference_frames": ref_frames,
+            "editable_prompts": {
+                "style_wrapper": style_desc,
+                "start_frame_edit_prompt": spec["start_frame_edit_prompt"],
+                "end_frame_edit_prompt": "" if not spec["use_end_frame"] else spec.get("end_frame_edit_prompt", ""),
+                "camera_motion": spec["camera_motion"],
+                "action_prompt": spec["action_prompt"],
+                "negative_constraints": "no cuts, no burned-in captions, no subtitles, no text overlays, no watermarks",
+            },
+            "nano_banana_payload": {
+                "provider": "vertex_ai",
+                "endpoint": "global",
+                "model": "gemini-nano-banana-3",
+                "output_resolution": "1K",
+                "attach_character_anchor": True,
+                "remove_burned_in_captions": True,
+            },
+            "veo_payload": {
+                "provider": "vertex_ai",
+                "endpoint": "us-central1",
+                "model": "veo-3.1-fast-generate-001",
+                "parameters": {
+                    "resolution": "720p",
+                    "aspectRatio": "9:16",
+                    "durationSeconds": veo_dur,
+                    "generateAudio": False,
                 },
-                "nano_banana_payload": {
-                    "provider": "vertex_ai",
-                    "endpoint": "global",
-                    "model": "gemini-nano-banana-3",
-                    "output_resolution": "1K",
-                    "remove_burned_in_captions": True,
-                },
-                "veo_payload": {
-                    "provider": "vertex_ai",
-                    "endpoint": "us-central1",
-                    "model": "veo-3.1-fast-generate-001",
-                    "parameters": {
-                        "resolution": "720p",
-                        "aspectRatio": "9:16",
-                        "durationSeconds": veo_dur,
-                        "generateAudio": False,
-                    },
-                },
-                "qa_criteria": {
-                    "five_frame_strip_check": True,
-                    "dense_action_check": True,
-                    "action_cue_tolerance_sec": 0.3,
-                },
-                "cost_estimate_usd": {
-                    "nano_banana_stills_count": still_count,
-                    "nano_banana_1k_output_usd": still_cost,
-                    "nano_banana_input_note": "plus image input token charges at execution time",
-                    "veo_duration_sec": veo_dur,
-                    "veo_usd": veo_cost,
-                    "take_total_est_usd": round(still_cost + veo_cost, 4),
-                },
-            }
-        )
+            },
+            "qa_criteria": {
+                "five_frame_strip_check": True,
+                "dense_action_check": True,
+                "action_cue_tolerance_sec": ACTION_CUE_TOLERANCE_SEC,
+                "shift_trim_before_respend": True,
+                "max_diagnosed_retries": 1,
+            },
+            "cost_estimate_usd": {
+                "nano_banana_stills_count": still_count,
+                "nano_banana_1k_output_usd": still_cost,
+                "nano_banana_input_note": "plus image input token charges at execution time",
+                "veo_duration_sec": veo_dur,
+                "veo_usd": veo_cost,
+                "take_total_est_usd": round(still_cost + veo_cost, 4),
+            },
+        }
+        if "matched_views_fallback" in spec:
+            take_entry["matched_views_fallback"] = spec["matched_views_fallback"]
+        takes.append(take_entry)
 
     total_est_usd = round(total_veo_cost + total_still_cost, 4)
     if total_est_usd > CLONE_MAX_COST_CAP_USD:
         raise ValueError(f"Pilot estimated cost ${total_est_usd:.4f} exceeds ${CLONE_MAX_COST_CAP_USD:.2f} cap")
 
     manifest: dict[str, Any] = {
-        "manifest_version": "pilot_v1",
+        "manifest_version": "pilot_v2",
         "plan_only": True,
         "paid_calls_executed": 0,
         "routing_policy": {
             "clone_provider": "vertex_ai_only",
+            "auth_mode": "adc_only",
             "disallowed_providers": ["fal", "kling", "h3_max", "ltx"],
             "image_model": "gemini-nano-banana-3",
             "image_endpoint": "global",
@@ -516,18 +913,31 @@ def plan_pilot_clone(
             "total_frames": total_frames,
             "duration_sec": probe["duration_sec"],
         },
+        "world_bible": dict(PILOT_WORLD_BIBLE),
+        "character_anchor": {
+            "source_role": "original_derived_character_anchor",
+            "original_frame_path": str(orig_anchor_png),
+            "source_frame_index": anchor_frame_idx,
+            "timestamp_sec": _frame_to_sec(anchor_frame_idx, fps_num, fps_den),
+            "remove_burned_in_captions": True,
+            "edit_prompt": anchor_edit_prompt,
+        },
         "source_edit": {
             "timebase": timebase,
             "validation": source_edit_validation,
+            "transitions": transitions,
             "segments": segments,
         },
+        "pilot_reference_windows": pilot_reference_windows,
         "generation_plan": {
             "pilot_scope": ["T3", "T5", "T8"],
             "retime_cap": [RETIME_CAP_MIN, RETIME_CAP_MAX],
             "qa_criteria": {
                 "five_frame_strip_check": True,
                 "dense_action_check": True,
-                "action_cue_tolerance_sec": 0.3,
+                "action_cue_tolerance_sec": ACTION_CUE_TOLERANCE_SEC,
+                "shift_trim_before_respend": True,
+                "max_diagnosed_retries": 1,
             },
             "takes": takes,
             "cost_summary_usd": {
@@ -535,8 +945,9 @@ def plan_pilot_clone(
                 "veo_rate_per_sec_usd": VEO_COST_PER_SEC_USD,
                 "veo_subtotal_usd": total_veo_cost,
                 "nano_banana_3_1k_per_still_usd": NANO_BANANA_3_1K_COST_USD,
+                "nano_banana_stills_count": still_count_total,
                 "nano_banana_stills_subtotal_usd": total_still_cost,
-                "nano_banana_input_note": "plus image input charges",
+                "nano_banana_input_note": "plus image input charges (1 anchor + 3 keyframe stills)",
                 "total_est_usd": total_est_usd,
                 "cap_usd": CLONE_MAX_COST_CAP_USD,
             },
@@ -563,21 +974,22 @@ def pilot_manifest_to_run_manifest(
     if not takes:
         raise ValueError("pilot_manifest has no generation_plan.takes to execute")
 
-    audio_path: Path | None = None
-    if source_video.exists() and _has_audio_stream(source_video):
-        audio_path = run_dir / "source_audio.wav"
-        if not audio_path.exists():
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", str(source_video), "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(audio_path)],
-                capture_output=True,
-                check=True,
-            )
-
+    anchor_cfg = pilot_manifest.get("character_anchor", {})
     shots: list[dict[str, Any]] = []
     for idx, take in enumerate(takes, start=1):
         refs = {r["role"]: r for r in take.get("reference_frames", [])}
         prompts = take.get("editable_prompts", {})
         veo_params = take.get("veo_payload", {}).get("parameters", {})
+        retime = compute_retime_check(
+            float(take["retained_source_dur_sec"]),
+            float(take["target_edit_dur_sec"]),
+        )
+        if not retime["within_cap"]:
+            raise ValueError(
+                f"Pilot take {take['test_id']} retime_ratio {retime['retime_ratio']} outside "
+                f"[{RETIME_CAP_MIN}, {RETIME_CAP_MAX}] — flagged for review."
+            )
+
         shots.append(
             {
                 "id": idx,
@@ -587,6 +999,7 @@ def pilot_manifest_to_run_manifest(
                 "end_sec": float(take["ref_window_sec"][1]),
                 "start_frame": int(take["retained_frame_range"][0]),
                 "end_frame": int(take["retained_frame_range"][1]),
+                "retained_source_dur_sec": float(take["retained_source_dur_sec"]),
                 "duration_sec": float(take["target_edit_dur_sec"]),
                 "veo_duration_sec": int(veo_params.get("durationSeconds", 4)),
                 "veo_aspect_ratio": str(veo_params.get("aspectRatio", "9:16")),
@@ -594,8 +1007,10 @@ def pilot_manifest_to_run_manifest(
                 "orig_mid": refs["mid_ref"]["path"],
                 "orig_end": refs["end_ref"]["path"],
                 "orig_strip": refs["5frame_strip"]["path"],
+                "orig_dense_strip": refs.get("dense_action_strip", {}).get("path", ""),
+                "matched_views_fallback": take.get("matched_views_fallback"),
                 "analysis": {
-                    "has_main_character": False,
+                    "has_main_character": bool(take.get("has_main_character", True)),
                     "use_end_frame": bool(take.get("use_end_frame", False)),
                     "camera_motion": prompts.get("camera_motion", ""),
                     "action_prompt": prompts.get("action_prompt", ""),
@@ -616,13 +1031,10 @@ def pilot_manifest_to_run_manifest(
         "total_frames": int(src_info["total_frames"]),
         "duration_sec": float(src_info["duration_sec"]),
         "aspect_ratio": str(src_info.get("aspect_ratio", "9:16")),
-        "audio_path": str(audio_path) if audio_path else None,
+        "audio_path": None,  # Clone mode never muxes original audio; ElevenLabs track handles narration
         "style_desc": style_desc,
-        "world_bible": {
-            "main_subject": "Storm chasers, plastic bottle vortex prop, and severe tornado weather environments",
-            "environment": "Great Plains storm exterior, indoor demonstration set, and storm shelter transition",
-            "best_anchor_shot_id": 1,
-        },
+        "world_bible": pilot_manifest.get("world_bible", dict(PILOT_WORLD_BIBLE)),
+        "character_anchor": anchor_cfg,
         "source_edit": pilot_manifest.get("source_edit"),
         "shots": shots,
     }
@@ -630,94 +1042,134 @@ def pilot_manifest_to_run_manifest(
     return run_manifest
 
 
-def detect_shot_boundaries(
+def _find_motion_pivots_in_segment(
     video_path: Path,
-    duration_sec: float,
-    scene_threshold: float = 0.30,
-    min_shot_sec: float = 4.0,
-    max_shot_sec: float = 8.0,
-) -> list[tuple[float, float]]:
-    """Detect scene cuts via FFmpeg and normalize shot durations to [min_shot_sec, max_shot_sec]."""
-    _validate_source_video_path(video_path)
-    cmd = [
-        "ffmpeg", "-i", str(video_path),
-        "-vf", f"select='gt(scene,{scene_threshold:.2f})',showinfo",
-        "-f", "null", "-",
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    cuts = [0.0]
-    for match in _SCENE_PTS_RE.finditer(proc.stderr):
-        t = float(match.group(1))
-        if 0.3 < t < duration_sec - 0.3:
-            cuts.append(t)
-    cuts.append(duration_sec)
-    cuts = sorted(set(round(c, 3) for c in cuts))
+    start_frame: int,
+    end_frame: int,
+    fps_num: int,
+    fps_den: int,
+    max_take_sec: float = 8.0,
+) -> list[tuple[int, int]]:
+    """Split a >8s continuous segment at camera/motion pivots rather than blind even-splitting."""
+    span_sec = (end_frame - start_frame) * fps_den / fps_num
+    if span_sec <= max_take_sec:
+        return [(start_frame, end_frame)]
 
-    # Merge tiny shots below min_shot_sec
-    merged: list[float] = [cuts[0]]
-    for t in cuts[1:-1]:
-        if t - merged[-1] >= min_shot_sec:
-            merged.append(t)
-    if duration_sec - merged[-1] < min_shot_sec and len(merged) > 1:
-        merged[-1] = duration_sec
-    else:
-        merged.append(duration_sec)
+    max_frames = max(2, int(round(max_take_sec * fps_num / fps_den)))
+    min_frames = max(2, int(round(2.5 * fps_num / fps_den)))
+    step_f = max(2, int(round(0.25 * fps_num / fps_den)))
+    sample_ids = list(range(start_frame, end_frame, step_f))
+    frames = _decode_frames_rgb_small(video_path, sample_ids)
 
-    # Split shots longer than max_shot_sec so Veo's 8s ceiling is respected
-    shots: list[tuple[float, float]] = []
-    for a, b in zip(merged[:-1], merged[1:]):
-        span = b - a
-        if span <= max_shot_sec:
-            shots.append((round(a, 3), round(b, 3)))
+    # Motion energy between consecutive sampled frames
+    motion_at: list[tuple[int, float]] = []
+    for a_idx, b_idx in zip(sample_ids[:-1], sample_ids[1:]):
+        if a_idx in frames and b_idx in frames:
+            diff = float(np.mean(np.abs(frames[b_idx] - frames[a_idx])))
+            motion_at.append((b_idx, diff))
+
+    ranges: list[tuple[int, int]] = []
+    cur = start_frame
+    while (end_frame - cur) > max_frames:
+        lo = cur + min_frames
+        hi = min(end_frame - min_frames, cur + max_frames)
+        if lo > hi:
+            lo = cur + 1
+            hi = min(end_frame - 1, cur + max_frames)
+        window_pts = [(f, d) for f, d in motion_at if lo <= f <= hi]
+        if window_pts:
+            # Prefer a motion pivot (inflection/minimum motion velocity where a camera move settles or turns)
+            pivot = min(window_pts, key=lambda x: x[1])[0]
         else:
-            n_parts = int(span // max_shot_sec) + 1
-            step = span / n_parts
-            for i in range(n_parts):
-                s_a = round(a + i * step, 3)
-                s_b = round(b if i == n_parts - 1 else a + (i + 1) * step, 3)
-                shots.append((s_a, s_b))
-    return shots
+            pivot = min(end_frame - 1, cur + max_frames)
+        ranges.append((cur, pivot))
+        cur = pivot
+    ranges.append((cur, end_frame))
+    return ranges
+
+
+def build_camera_journey_takes(
+    video_path: Path,
+    probe: dict[str, Any],
+    transitions_data: dict[str, Any],
+    max_take_sec: float = 8.0,
+) -> list[dict[str, Any]]:
+    """Build full-run takes from real transitions without merging <4s shots or blind even-splitting."""
+    fps_num = int(probe["fps_num"])
+    fps_den = int(probe["fps_den"])
+    segments = transitions_data["segments"]
+
+    takes: list[dict[str, Any]] = []
+    take_idx = 1
+    for seg in segments:
+        sf = int(seg["start_frame"])
+        ef = int(seg["end_frame"])
+        sub_ranges = _find_motion_pivots_in_segment(
+            video_path, sf, ef, fps_num, fps_den, max_take_sec=max_take_sec
+        )
+        for sub_sf, sub_ef in sub_ranges:
+            start_sec = _frame_to_sec(sub_sf, fps_num, fps_den)
+            end_sec = _frame_to_sec(sub_ef, fps_num, fps_den)
+            dur = round(max(0.05, end_sec - start_sec), 4)
+            is_continuous = (
+                seg["transition_in"] == "continuous_move"
+                or seg["transition_out"] == "continuous_move"
+                or len(sub_ranges) > 1
+            )
+            takes.append(
+                {
+                    "id": take_idx,
+                    "source_segment_id": seg["segment_id"],
+                    "start_frame": sub_sf,
+                    "end_frame": sub_ef,
+                    "start_sec": start_sec,
+                    "end_sec": end_sec,
+                    "duration_sec": dur,
+                    "transition_in": seg["transition_in"] if sub_sf == sf else "continuous_move",
+                    "transition_out": seg["transition_out"] if sub_ef == ef else "continuous_move",
+                    "is_continuous_camera_journey": is_continuous,
+                    "default_i2v_mode": "start_frame_only",
+                }
+            )
+            take_idx += 1
+    return takes
 
 
 def ingest_and_segment_video(
     *,
     source_video: Path,
     run_dir: Path,
-    scene_threshold: float = 0.30,
+    scene_threshold: float = 0.30,  # kept in signature for CLI compatibility; real transitions drive segmentation
 ) -> dict[str, Any]:
-    """Probe source video, extract audio, detect shots, and extract start/mid/end/5-frame strips."""
+    """Probe source video, detect real transitions, build camera-journey takes (keeping <4s shots), extract PNGs."""
+    del scene_threshold
     _validate_source_video_path(source_video)
-    info = probe_video_exact(source_video)
-    width, height = info["width"], info["height"]
-    fps = float(info["fps"])
-    fps_num, fps_den = info["fps_num"], info["fps_den"]
-    total_frames = info["total_frames"]
-    duration_sec = info["duration_sec"]
-    aspect_ratio = info["aspect_ratio"]
+    probe = probe_video_exact(source_video)
+    width, height = probe["width"], probe["height"]
+    fps = float(probe["fps"])
+    fps_num, fps_den = probe["fps_num"], probe["fps_den"]
+    total_frames = probe["total_frames"]
+    duration_sec = probe["duration_sec"]
+    aspect_ratio = probe["aspect_ratio"]
 
+    run_dir.mkdir(parents=True, exist_ok=True)
     shots_dir = run_dir / "source_shots"
     shots_dir.mkdir(parents=True, exist_ok=True)
 
-    audio_path: Path | None = None
-    if _has_audio_stream(source_video):
-        audio_path = run_dir / "source_audio.wav"
-        if not audio_path.exists():
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", str(source_video), "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(audio_path)],
-                capture_output=True,
-                check=True,
-            )
+    detected = detect_real_transitions(source_video, probe)
+    source_edit_validation = validate_source_edit(
+        detected["segments"], total_frames, transitions=detected["transitions"]
+    )
+    takes = build_camera_journey_takes(source_video, probe, detected)
 
-    boundaries = detect_shot_boundaries(source_video, duration_sec, scene_threshold=scene_threshold)
     shots: list[dict[str, Any]] = []
-    source_edit_segments: list[dict[str, Any]] = []
-    prev_end_frame = 0
-    for idx, (start_sec, end_sec) in enumerate(boundaries, start=1):
-        sf = prev_end_frame
-        remaining = len(boundaries) - idx
-        ef = total_frames if idx == len(boundaries) else min(total_frames - remaining, max(sf + 1, _sec_to_frame(end_sec, fps_num, fps_den, total_frames)))
-        prev_end_frame = ef
-        dur = round(max(0.2, end_sec - start_sec), 3)
+    for take in takes:
+        idx = take["id"]
+        sf = take["start_frame"]
+        ef = take["end_frame"]
+        last_included = max(sf, ef - 1)
+        mid_frame = sf + (ef - sf) // 2
+
         s_dir = shots_dir / f"shot_{idx:03d}"
         s_dir.mkdir(parents=True, exist_ok=True)
 
@@ -729,55 +1181,44 @@ def ingest_and_segment_video(
         if not orig_start.exists():
             _extract_frame_by_index(source_video, sf, orig_start)
         if not orig_mid.exists():
-            _extract_frame_by_index(source_video, sf + (ef - sf) // 2, orig_mid)
+            _extract_frame_by_index(source_video, mid_frame, orig_mid)
         if not orig_end.exists():
-            _extract_frame_by_index(source_video, max(sf, ef - 1), orig_end)
+            _extract_frame_by_index(source_video, last_included, orig_end)
         if not orig_strip.exists():
-            _extract_shot_strip(source_video, start_sec, end_sec, orig_strip)
+            strip_indices = [
+                min(last_included, sf + int(round((last_included - sf) * frac)))
+                for frac in (0.0, 0.25, 0.50, 0.75, 1.0)
+            ]
+            _extract_strip_by_frames(source_video, strip_indices, orig_strip, prefix=f"shot_{idx:03d}")
 
         shots.append(
             {
-                "id": idx,
-                "start_sec": _frame_to_sec(sf, fps_num, fps_den),
-                "end_sec": _frame_to_sec(ef, fps_num, fps_den),
-                "start_frame": sf,
-                "end_frame": ef,
-                "duration_sec": dur,
+                **take,
+                "retained_source_dur_sec": take["duration_sec"],
                 "orig_start": str(orig_start),
                 "orig_mid": str(orig_mid),
                 "orig_end": str(orig_end),
                 "orig_strip": str(orig_strip),
             }
         )
-        source_edit_segments.append(
-            {
-                "segment_id": f"seg_{idx:03d}",
-                "shot_id": idx,
-                "start_frame": sf,
-                "end_frame": ef,
-                "frame_count": ef - sf,
-                "start_sec": _frame_to_sec(sf, fps_num, fps_den),
-                "end_sec": _frame_to_sec(ef, fps_num, fps_den),
-                "transition_in": "hard_cut",
-                "transition_out": "hard_cut",
-            }
-        )
 
-    source_edit_validation = validate_source_edit(source_edit_segments, total_frames)
     manifest = {
         "source_video": str(source_video),
         "width": width,
         "height": height,
         "fps": fps,
-        "timebase": info["r_frame_rate"],
+        "timebase": probe["r_frame_rate"],
+        "fps_num": fps_num,
+        "fps_den": fps_den,
         "total_frames": total_frames,
         "duration_sec": duration_sec,
         "aspect_ratio": aspect_ratio,
-        "audio_path": str(audio_path) if audio_path else None,
+        "audio_path": None,  # Clone Mode does not mux original audio; narration comes from clone_audio
         "source_edit": {
-            "timebase": info["r_frame_rate"],
+            "timebase": probe["r_frame_rate"],
             "validation": source_edit_validation,
-            "segments": source_edit_segments,
+            "transitions": detected["transitions"],
+            "segments": detected["segments"],
         },
         "shots": shots,
     }
@@ -785,57 +1226,60 @@ def ingest_and_segment_video(
     return manifest
 
 
-def _extract_shot_strip(video_path: Path, start_sec: float, end_sec: float, out_strip: Path) -> Path:
-    dur = max(0.2, end_sec - start_sec)
-    frames: list[Image.Image] = []
-    tmp_dir = out_strip.parent / "_tmp_strip"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    for i in range(5):
-        t = start_sec + dur * (0.05 + 0.22 * i)
-        fp = tmp_dir / f"f{i}.png"
-        _extract_frame(video_path, min(t, end_sec), fp)
-        with Image.open(fp) as im:
-            frames.append(im.convert("RGB"))
-    w, h = frames[0].size
-    strip = Image.new("RGB", (w * 5, h))
-    for i, im in enumerate(frames):
-        strip.paste(im, (i * w, 0))
-    strip.save(out_strip)
-    return out_strip
+def _vision_json_call(
+    *,
+    vision_client: Any,
+    step_key: str,
+    stage: str,
+    prompt: str,
+    image_paths: list[Path],
+    temperature: float = 0.1,
+) -> dict[str, Any]:
+    """Call Vertex ADC vision JSON endpoint (never fal or non-ADC API key for Clone Mode)."""
+    if vision_client is None:
+        raise RuntimeError("Vertex vision client is required for Clone Mode vision/QA calls.")
+    return vision_client.generate_json(
+        step_key=step_key,
+        stage=stage,
+        prompt=prompt,
+        image_paths=image_paths,
+        temperature=temperature,
+    )
 
 
 def analyze_shots_with_gemini(
     *,
     manifest: dict[str, Any],
     style_key: str,
-    gemini: GeminiFlashClient,
+    gemini: Any,
     run_dir: Path,
+    settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """Extract canonical World Bible and per-shot Nano Banana + Veo prompts using Gemini Vision."""
+    """Extract World Bible and per-shot prompts via Vertex ADC vision; default to start-frame I2V."""
     shots = manifest["shots"]
     style_desc = STYLE_WRAPPERS.get(style_key, STYLE_WRAPPERS["clone_photoreal"])
+    veo_model = settings.vertex_veo_model if settings is not None else "veo-3.1-fast-generate-001"
 
-    # 1. Global World Bible from up to 6 representative mid-frames
     step = max(1, len(shots) // 6)
     sample_shots = shots[::step][:6]
     sample_imgs = [Path(s["orig_mid"]) for s in sample_shots]
     sample_ids = [s["id"] for s in sample_shots]
 
-    world_bible = gemini.generate_json(
+    world_bible = _vision_json_call(
+        vision_client=gemini,
         step_key="clone_world_bible",
-        stage="Clone Stage 2a: Global World & Identity Bible",
+        stage="Clone Stage 2a: Global World & Identity Bible (Vertex ADC)",
         prompt=(
             f"You are analyzing {len(sample_imgs)} key frames (from shots {sample_ids}) of a source video "
             "to clone it into a higher-fidelity visual style.\n"
             f"Target visual style: {style_desc}\n\n"
-            "Identify the recurring main character(s), their exact clothing/hair/colors, recurring props, "
-            "environment/architecture, and which shot ID from the list has the clearest front/3-quarter view "
-            "of the main character to use as a canonical identity anchor.\n"
+            "Describe the actual recurring subject(s), exact clothing/hair/colors, real props, and real environment. "
+            "Pick the clearest shot ID from the list to derive an original-frame character anchor.\n"
             "Return JSON ONLY:\n"
             "{\n"
-            '  "main_subject": "detailed physical & outfit description",\n'
+            '  "main_subject": "exact physical & outfit description",\n'
             '  "recurring_props": "comma-separated key props & colors",\n'
-            '  "environment": "setting, buildings, sky, weather",\n'
+            '  "environment": "actual settings, buildings, interior/exterior details",\n'
             f'  "best_anchor_shot_id": {sample_ids[0]}\n'
             "}"
         ),
@@ -845,36 +1289,44 @@ def analyze_shots_with_gemini(
     manifest["world_bible"] = world_bible
     manifest["style_desc"] = style_desc
 
-    # 2. Per-shot strip analysis
     for shot in shots:
         sid = shot["id"]
-        analysis = gemini.generate_json(
+        dur = float(shot["duration_sec"])
+        veo_dur = choose_veo_duration(dur, veo_model)
+        retime_ok = RETIME_CAP_MIN <= (dur / veo_dur) <= RETIME_CAP_MAX
+        is_cont = bool(shot.get("is_continuous_camera_journey", False))
+
+        analysis = _vision_json_call(
+            vision_client=gemini,
             step_key=f"clone_shot_{sid:03d}_analysis",
-            stage="Clone Stage 2b: Shot Motion & Keyframe Analysis",
+            stage="Clone Stage 2b: Shot Motion & Keyframe Analysis (Vertex ADC)",
             prompt=(
-                f"Analyze this 5-frame chronological storyboard strip of Shot {sid} ({shot['duration_sec']}s).\n"
+                f"Analyze this 5-frame chronological storyboard strip of Shot {sid} ({dur:.2f}s).\n"
                 f"World Bible: {json.dumps(world_bible)}\n"
                 f"Target Visual Style: {style_desc}\n\n"
-                "We will re-render the start frame (and optionally end frame) with Nano Banana, then animate with Veo.\n"
                 "Rules:\n"
-                "- Set use_end_frame=true ONLY if the shot is a continuous camera/object motion from frame 1 to frame 5 "
-                "without an abrupt cut or teleportation.\n"
-                "- start_frame_edit_prompt and end_frame_edit_prompt must instruct Nano Banana to preserve the EXACT "
-                "composition, camera angle, pose, and object placement of the source frame while upgrading to the Target Visual Style.\n"
-                "- action_prompt must describe exact physics, subject motion, debris/effects, and camera motion for Veo.\n\n"
+                "- Default use_end_frame=false (start-frame I2V). Set use_end_frame=true ONLY if continuous motion "
+                "with no cut/wipe/dissolve AND end frame is an authentic continuous end state.\n"
+                "- start_frame_edit_prompt must remove all burned-in captions/subtitles/text overlays and preserve "
+                "exact composition, camera angle, pose, and object placement.\n"
+                "- action_prompt MUST state 'one continuous shot, no cuts' and the explicit camera path.\n\n"
                 "Return JSON ONLY:\n"
                 "{\n"
                 '  "has_main_character": true,\n'
-                '  "use_end_frame": true,\n'
-                '  "camera_motion": "...",\n'
-                '  "action_prompt": "...",\n'
+                '  "use_end_frame": false,\n'
+                '  "camera_motion": "One continuous shot, no cuts: ...",\n'
+                '  "action_prompt": "One continuous shot, no cuts. ...",\n'
                 '  "start_frame_edit_prompt": "...",\n'
-                '  "end_frame_edit_prompt": "..."\n'
+                '  "end_frame_edit_prompt": ""\n'
                 "}"
             ),
             image_paths=[Path(shot["orig_strip"])],
             temperature=0.2,
         )
+        # Enforce brief checks for end-frame guidance: continuous journey + 0.90-1.10x ratio
+        if not (bool(analysis.get("use_end_frame", False)) and is_cont and retime_ok):
+            analysis["use_end_frame"] = False
+        shot["veo_duration_sec"] = veo_dur
         shot["analysis"] = analysis
 
     (run_dir / "clone_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -890,9 +1342,7 @@ def _render_nano_banana_frame(
     out_path: Path,
     aspect_ratio: str,
     backend: str,
-    settings: Settings,
-    gemini: GeminiFlashClient,
-    vertex_client: Any = None,
+    vertex_client: Any,
 ) -> Path:
     if backend != "vertex":
         raise ValueError(
@@ -916,39 +1366,46 @@ def generate_clone_keyframes(
     manifest: dict[str, Any],
     backend: str,
     settings: Settings,
-    gemini: GeminiFlashClient,
+    gemini: Any,
     run_dir: Path,
     vertex_client: Any = None,
 ) -> dict[str, Any]:
-    """Generate canonical character anchor + Nano Banana start/end frames with layout QA."""
+    """Generate original-derived character anchor + Nano Banana 3 keyframes with fail-closed QA."""
     kf_dir = run_dir / "clone_keyframes"
     kf_dir.mkdir(parents=True, exist_ok=True)
     aspect_ratio = manifest["aspect_ratio"]
     style_desc = manifest["style_desc"]
     world_bible = manifest["world_bible"]
     shots = manifest["shots"]
+    anchor_cfg = manifest.get("character_anchor", {})
 
-    # 1. Canonical Character Anchor (only when at least one shot needs character identity consistency)
+    # 1. Original-derived Canonical Character Anchor
     needs_anchor = any(bool(s.get("analysis", {}).get("has_main_character", True)) for s in shots)
     char_anchor_path = kf_dir / "character_anchor.png"
     if needs_anchor:
-        anchor_sid = int(world_bible.get("best_anchor_shot_id", 1))
-        anchor_src = next((Path(s["orig_start"]) for s in shots if s["id"] == anchor_sid), Path(shots[0]["orig_start"]))
+        orig_anchor_str = anchor_cfg.get("original_frame_path")
+        if orig_anchor_str and Path(orig_anchor_str).exists():
+            anchor_src = Path(orig_anchor_str)
+        else:
+            anchor_sid = int(world_bible.get("best_anchor_shot_id", 1))
+            anchor_src = next(
+                (Path(s["orig_start"]) for s in shots if s["id"] == anchor_sid),
+                Path(shots[0]["orig_start"]),
+            )
+        anchor_prompt = anchor_cfg.get("edit_prompt") or (
+            f"Re-render Image 1 in {style_desc}. "
+            f"Preserve the exact character identity ({world_bible.get('main_subject', '')}), "
+            "remove all burned-in captions, subtitles, emojis, and text overlays cleanly, and keep exact pose/framing."
+        )
         if not char_anchor_path.exists():
             _render_nano_banana_frame(
                 step_key="clone_character_anchor",
-                stage="Clone Stage 3a: Canonical Character Anchor (Nano Banana 3)",
-                prompt=(
-                    f"Re-render Image 1 in {style_desc}. "
-                    f"Preserve the exact character identity, face, hair, and outfit ({world_bible.get('main_subject', '')}), "
-                    "and exact pose/framing. High detail, consistent lighting, no text."
-                ),
+                stage="Clone Stage 3a: Original-Derived Character Anchor (Nano Banana 3)",
+                prompt=anchor_prompt,
                 image_paths=[anchor_src],
                 out_path=char_anchor_path,
                 aspect_ratio=aspect_ratio,
                 backend=backend,
-                settings=settings,
-                gemini=gemini,
                 vertex_client=vertex_client,
             )
         manifest["character_anchor_path"] = str(char_anchor_path)
@@ -961,89 +1418,110 @@ def generate_clone_keyframes(
         ana = shot["analysis"]
         has_char = bool(ana.get("has_main_character", True))
         use_end = bool(ana.get("use_end_frame", False))
+        dur = float(shot["duration_sec"])
         if use_end:
-            dur = float(shot["duration_sec"])
-            veo_dur = min((4, 6, 8), key=lambda d: abs(d - dur))
-            ratio = veo_dur / max(dur, 0.1)
-            if not (0.90 <= ratio <= 1.10):
+            veo_dur = int(shot.get("veo_duration_sec") or choose_veo_duration(dur, settings.vertex_veo_model))
+            retime = compute_retime_check(dur, float(veo_dur))
+            if not retime["within_cap"]:
                 use_end = False
                 ana["use_end_frame"] = False
 
         refs_start = [Path(shot["orig_start"])] + ([char_anchor_path] if has_char else [])
         identity_clause = (
-            "Image 2 is the canonical character identity anchor: preserve that exact person's face, hair, and outfit. "
+            f"Image 2 is the canonical character identity anchor ({world_bible.get('main_subject', '')}): "
+            "preserve that exact person's face, beard, hair, clothing, and sneakers. "
             if has_char else ""
         )
         start_prompt = (
             f"Re-render Image 1 in {style_desc}. {identity_clause}"
+            "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly. "
             "Strictly preserve Image 1's exact camera angle, spatial layout, character pose, and object positions. "
             + str(ana.get("start_frame_edit_prompt", ""))
-        )
+        ).strip()
 
         clone_start = kf_dir / f"shot_{sid:03d}_start.png"
         if not clone_start.exists():
             _render_nano_banana_frame(
                 step_key=f"clone_shot_{sid:03d}_start",
-                stage="Clone Stage 3b: Start Keyframe (Nano Banana)",
+                stage="Clone Stage 3b: Start Keyframe (Nano Banana 3)",
                 prompt=start_prompt,
                 image_paths=refs_start,
                 out_path=clone_start,
                 aspect_ratio=aspect_ratio,
                 backend=backend,
-                settings=settings,
-                gemini=gemini,
                 vertex_client=vertex_client,
             )
 
-        # Layout & Identity QA
-        qa = gemini.generate_json(
+        # Fail-closed Layout & Identity QA (missing "pass" field MUST fail, never default True)
+        qa = _vision_json_call(
+            vision_client=gemini,
             step_key=f"clone_shot_{sid:03d}_kf_qa",
-            stage="Clone Stage 3c: Keyframe Layout & Identity QA",
+            stage="Clone Stage 3c: Keyframe Layout & Identity QA (Vertex ADC)",
             prompt=(
-                "Compare Image 1 (original 3D frame) and Image 2 (cloned re-rendered frame). "
-                "Verify: (1) camera angle, character pose, and major object positions match Image 1, "
-                "(2) clean rendering with no distorted limbs or unintended text. "
+                "Compare Image 1 (original frame) and Image 2 (cloned re-rendered frame). "
+                "Verify: (1) camera angle, character identity/clothing, and major object positions match Image 1, "
+                "(2) all burned-in captions/text overlays are removed cleanly without artifacts. "
                 'Return JSON ONLY: {"pass": true|false, "reason": "..."}'
             ),
             image_paths=[Path(shot["orig_start"]), clone_start],
             temperature=0.1,
         )
-        if not qa.get("pass", True):
+        qa_passed = qa.get("pass") is True
+        shot["keyframe_qa"] = qa
+        if not qa_passed:
             retry_start = kf_dir / f"shot_{sid:03d}_start_retry.png"
-            _render_nano_banana_frame(
-                step_key=f"clone_shot_{sid:03d}_start_retry",
-                stage="Clone Stage 3b: Start Keyframe Retry (Nano Banana)",
-                prompt=start_prompt + f" FIX PREVIOUS ISSUE: {qa.get('reason', '')}",
-                image_paths=refs_start,
-                out_path=retry_start,
-                aspect_ratio=aspect_ratio,
-                backend=backend,
-                settings=settings,
-                gemini=gemini,
-                vertex_client=vertex_client,
-            )
+            if not retry_start.exists():
+                _render_nano_banana_frame(
+                    step_key=f"clone_shot_{sid:03d}_start_retry",
+                    stage="Clone Stage 3b: Start Keyframe Retry (Nano Banana 3)",
+                    prompt=start_prompt + f" FIX PREVIOUS ISSUE: {qa.get('reason', 'missing pass or layout mismatch')}",
+                    image_paths=refs_start,
+                    out_path=retry_start,
+                    aspect_ratio=aspect_ratio,
+                    backend=backend,
+                    vertex_client=vertex_client,
+                )
             clone_start = retry_start
+            qa_retry = _vision_json_call(
+                vision_client=gemini,
+                step_key=f"clone_shot_{sid:03d}_kf_qa_retry",
+                stage="Clone Stage 3c: Keyframe Retry QA (Vertex ADC)",
+                prompt=(
+                    "Compare Image 1 (original frame) and Image 2 (retried cloned frame). "
+                    'Return JSON ONLY: {"pass": true|false, "reason": "..."}'
+                ),
+                image_paths=[Path(shot["orig_start"]), clone_start],
+                temperature=0.1,
+            )
+            shot["keyframe_qa_retry"] = qa_retry
+            if qa_retry.get("pass") is not True:
+                shot["needs_review"] = True
+                shot["keyframe_qa_status"] = "FLAGGED_FOR_REVIEW"
+            else:
+                shot["keyframe_qa_status"] = "PASSED_RETRY"
+        else:
+            shot["keyframe_qa_status"] = "PASSED"
+
         shot["clone_start"] = str(clone_start)
 
         if use_end:
             refs_end = [Path(shot["orig_end"])] + ([char_anchor_path] if has_char else [])
             end_prompt = (
                 f"Re-render Image 1 in {style_desc}. {identity_clause}"
+                "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly. "
                 "Strictly preserve Image 1's exact camera angle, spatial layout, and object positions. "
                 + str(ana.get("end_frame_edit_prompt", ""))
-            )
+            ).strip()
             clone_end = kf_dir / f"shot_{sid:03d}_end.png"
             if not clone_end.exists():
                 _render_nano_banana_frame(
                     step_key=f"clone_shot_{sid:03d}_end",
-                    stage="Clone Stage 3d: End Keyframe (Nano Banana)",
+                    stage="Clone Stage 3d: End Keyframe (Nano Banana 3)",
                     prompt=end_prompt,
                     image_paths=refs_end,
                     out_path=clone_end,
                     aspect_ratio=aspect_ratio,
                     backend=backend,
-                    settings=settings,
-                    gemini=gemini,
                     vertex_client=vertex_client,
                 )
             shot["clone_end"] = str(clone_end)
@@ -1054,43 +1532,228 @@ def generate_clone_keyframes(
     return manifest
 
 
+def find_best_in_point(
+    raw_mp4: Path,
+    orig_strip_path: Path,
+    target_window_dur: float,
+    *,
+    use_end_frame: bool = False,
+    step_sec: float = 0.15,
+) -> dict[str, Any]:
+    """Search for the best trim start (-ss) within raw_mp4 covering target_window_dur (retaining end state if end-frame guided)."""
+    probed = probe_video(raw_mp4)
+    raw_dur = float(probed["duration_sec"])
+    win_dur = min(raw_dur, max(0.2, float(target_window_dur)))
+
+    if use_end_frame:
+        # Retain the end-frame state (and start-frame too when raw_dur / target_window_dur fits 0.90-1.10x)
+        if RETIME_CAP_MIN <= (raw_dur / max(0.2, float(target_window_dur))) <= RETIME_CAP_MAX:
+            return {
+                "trim_start_sec": 0.0,
+                "trim_end_sec": round(raw_dur, 3),
+                "window_dur_sec": round(raw_dur, 3),
+                "raw_duration_sec": round(raw_dur, 3),
+                "retained_end_frame": True,
+                "score": 1.0,
+                "candidates": [{"trim_start_sec": 0.0, "score": 1.0}],
+            }
+        trim_ss = round(max(0.0, raw_dur - win_dur), 3)
+        return {
+            "trim_start_sec": trim_ss,
+            "trim_end_sec": round(raw_dur, 3),
+            "window_dur_sec": round(win_dur, 3),
+            "raw_duration_sec": round(raw_dur, 3),
+            "retained_end_frame": True,
+            "score": 1.0,
+            "candidates": [{"trim_start_sec": trim_ss, "score": 1.0}],
+        }
+
+    if not orig_strip_path.exists() or raw_dur <= win_dur + 0.05:
+        return {
+            "trim_start_sec": 0.0,
+            "trim_end_sec": round(win_dur, 3),
+            "window_dur_sec": round(win_dur, 3),
+            "raw_duration_sec": round(raw_dur, 3),
+            "retained_end_frame": False,
+            "score": 0.0,
+            "candidates": [{"trim_start_sec": 0.0, "score": 0.0}],
+        }
+
+    # Split 5-frame original strip into 5 small comparison panels
+    with Image.open(orig_strip_path) as st_im:
+        st_rgb = st_im.convert("RGB")
+        sw, sh = st_rgb.size
+        panel_w = max(1, sw // 5)
+        ref_panels: list[np.ndarray] = []
+        for i in range(5):
+            crop = st_rgb.crop((i * panel_w, 0, (i + 1) * panel_w, sh)).resize((64, 114))
+            ref_panels.append(np.asarray(crop, dtype=np.float32))
+
+    # Decode raw_mp4 densely (~10 fps at 64x114) once in memory for fast sliding-window scoring
+    sample_fps = 10.0
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(raw_mp4),
+        "-vf", f"fps={sample_fps},scale=64:114",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, check=False)
+    frame_bytes = 64 * 114 * 3
+    n_samples = len(proc.stdout) // frame_bytes
+    if n_samples < 5:
+        return {
+            "trim_start_sec": 0.0,
+            "trim_end_sec": round(win_dur, 3),
+            "window_dur_sec": round(win_dur, 3),
+            "raw_duration_sec": round(raw_dur, 3),
+            "retained_end_frame": False,
+            "score": 0.0,
+            "candidates": [{"trim_start_sec": 0.0, "score": 0.0}],
+        }
+
+    decoded = [
+        np.frombuffer(proc.stdout[i * frame_bytes:(i + 1) * frame_bytes], dtype=np.uint8)
+        .reshape((114, 64, 3))
+        .astype(np.float32)
+        for i in range(n_samples)
+    ]
+
+    max_ss = max(0.0, raw_dur - win_dur)
+    candidates: list[dict[str, float]] = []
+    ss = 0.0
+    while ss <= max_ss + 1e-6:
+        sample_idxs = [
+            min(n_samples - 1, max(0, int(round((ss + win_dur * (i / 4.0)) * sample_fps))))
+            for i in range(5)
+        ]
+        # Visual alignment + internal motion energy (avoid flat static segments)
+        l1_errs = [
+            float(np.mean(np.abs(decoded[s_i] - ref_panels[p_i]))) / 255.0
+            for p_i, s_i in enumerate(sample_idxs)
+        ]
+        motion_deltas = [
+            float(np.mean(np.abs(decoded[sample_idxs[i + 1]] - decoded[sample_idxs[i]]))) / 255.0
+            for i in range(4)
+        ]
+        mean_motion = float(np.mean(motion_deltas))
+        motion_bonus = min(0.15, mean_motion * 1.5)
+        score = round((1.0 - float(np.mean(l1_errs))) + motion_bonus, 4)
+        candidates.append({"trim_start_sec": round(ss, 3), "score": score})
+        ss += step_sec
+
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+    best = candidates[0]
+    return {
+        "trim_start_sec": best["trim_start_sec"],
+        "trim_end_sec": round(min(raw_dur, best["trim_start_sec"] + win_dur), 3),
+        "window_dur_sec": round(win_dur, 3),
+        "raw_duration_sec": round(raw_dur, 3),
+        "retained_end_frame": False,
+        "score": best["score"],
+        "candidates": candidates[:5],
+    }
+
+
+def _run_retained_window_qa(
+    *,
+    shot: dict[str, Any],
+    raw_mp4: Path,
+    trim_start_sec: float,
+    window_dur: float,
+    vid_dir: Path,
+    vision_client: Any,
+    attempt_tag: str,
+) -> dict[str, Any]:
+    """Compare retained Veo slice [trim_start, trim_start + window_dur] against matching original window."""
+    sid = shot["id"]
+    trim_end = trim_start_sec + window_dur
+    clone_5strip = vid_dir / f"shot_{sid:03d}_{attempt_tag}_5strip.png"
+    _extract_strip_window(raw_mp4, trim_start_sec, trim_end, clone_5strip, num_frames=5, prefix=f"s{sid}_{attempt_tag}_5")
+
+    imgs = [Path(shot["orig_strip"]), clone_5strip]
+    dense_note = ""
+    orig_dense = Path(shot["orig_dense_strip"]) if shot.get("orig_dense_strip") else None
+    if orig_dense and orig_dense.exists():
+        clone_dense = vid_dir / f"shot_{sid:03d}_{attempt_tag}_dense.png"
+        _extract_strip_window(
+            raw_mp4,
+            trim_start_sec + window_dur * 0.08,
+            trim_start_sec + window_dur * 0.92,
+            clone_dense,
+            num_frames=7,
+            prefix=f"s{sid}_{attempt_tag}_d",
+        )
+        imgs.extend([orig_dense, clone_dense])
+        dense_note = (
+            " Image 3 is the ORIGINAL 7-frame dense action strip and Image 4 is the AI CLONED 7-frame dense action strip."
+        )
+
+    qa = _vision_json_call(
+        vision_client=vision_client,
+        step_key=f"clone_shot_{sid:03d}_vid_qa_{attempt_tag}",
+        stage="Clone Stage 4b: Retained-Window 5-Frame + Dense Action QA (Vertex ADC)",
+        prompt=(
+            f"Compare the retained Veo window [{trim_start_sec:.2f}s, {trim_end:.2f}s] (span {window_dur:.2f}s) "
+            f"against the matching ORIGINAL window ({shot.get('test_id', sid)}). "
+            "Image 1 is the ORIGINAL 5-frame strip. Image 2 is the AI CLONED 5-frame strip."
+            f"{dense_note} "
+            f"Action cue tolerance is ~{ACTION_CUE_TOLERANCE_SEC:.1f}s. Verify: "
+            "(1) camera path & screen direction match Image 1 without unintended cuts, "
+            "(2) main action cues align within 0.3s, "
+            "(3) character identity/props remain coherent without severe glitches or captions. "
+            'Return JSON ONLY: {"pass": true|false, "cue_offset_sec": 0.0, '
+            '"diagnosis": "ok"|"timing_shift"|"bad_still"|"prompt_drift"|"last_frame_artifact", "reason": "..."}'
+        ),
+        image_paths=imgs,
+        temperature=0.1,
+    )
+    qa["passed"] = (qa.get("pass") is True)
+    return qa
+
+
 def generate_clone_videos(
     *,
     manifest: dict[str, Any],
     backend: str,
     settings: Settings,
-    gemini: GeminiFlashClient,
+    gemini: Any,
     veo: VeoClient | None,
     run_dir: Path,
+    vertex_client: Any = None,
 ) -> dict[str, Any]:
-    """Generate per-shot video clips via Vertex AI Veo (First+Last Frame or I2V) + 5-frame comparison QA."""
+    """Generate Veo 3.1 Fast clips, run in-point search + retained-window QA, shift trim first, then max 1 diagnosed retry."""
     if backend != "vertex":
         raise ValueError(
             f"Clone Mode routes ONLY through Vertex AI (got backend='{backend}'). "
             "fal, Kling, H3 Max, and LTX are disabled for Clone Mode."
         )
+    if veo is None:
+        raise RuntimeError("vertex backend selected but VeoClient is not initialized")
+
     vid_dir = run_dir / "clone_videos"
     vid_dir.mkdir(parents=True, exist_ok=True)
+    kf_dir = run_dir / "clone_keyframes"
     aspect_ratio = manifest["aspect_ratio"]
+    style_desc = manifest["style_desc"]
 
     for shot in manifest["shots"]:
         sid = shot["id"]
-        dur = float(shot["duration_sec"])
-        veo_req_dur = float(shot.get("veo_duration_sec") or dur)
+        target_dur = float(shot["duration_sec"])
+        retained_dur = float(shot.get("retained_source_dur_sec") or target_dur)
+        veo_req_dur = float(shot.get("veo_duration_sec") or choose_veo_duration(target_dur, settings.vertex_veo_model))
         shot_aspect = str(shot.get("veo_aspect_ratio") or aspect_ratio)
         ana = shot["analysis"]
+        use_end = bool(ana.get("use_end_frame", False))
         start_img = Path(shot["clone_start"])
-        end_img = Path(shot["clone_end"]) if shot.get("clone_end") else None
+        end_img = Path(shot["clone_end"]) if (use_end and shot.get("clone_end")) else None
+
         prompt = (
-            f"{ana.get('action_prompt', '')} "
+            f"One continuous shot, no cuts. {ana.get('action_prompt', '')} "
             f"Camera: {ana.get('camera_motion', 'match reference')}. "
-            f"Style: {manifest['style_desc']}."
+            f"Style: {style_desc}."
         ).strip()
 
         raw_mp4 = vid_dir / f"shot_{sid:03d}_raw.mp4"
         if not raw_mp4.exists():
-            if veo is None:
-                raise RuntimeError("vertex backend selected but VeoClient is not initialized")
             veo.generate_video(
                 step_key=f"clone_shot_{sid:03d}_veo",
                 stage="Clone Stage 4: Veo 3.1 Fast (Vertex AI us-central1)",
@@ -1102,28 +1765,187 @@ def generate_clone_videos(
                 duration_sec=veo_req_dur,
             )
 
-        shot["raw_video_path"] = str(raw_mp4)
-        probed = probe_video(raw_mp4)
-        shot["probed_video"] = probed
-
-        clone_strip = vid_dir / f"shot_{sid:03d}_strip.png"
-        extract_5_frame_filmstrip(raw_mp4, clone_strip, float(probed["duration_sec"]))
-        qa = gemini.generate_json(
-            step_key=f"clone_shot_{sid:03d}_vid_qa",
-            stage="Clone Stage 4b: 5-Frame Clone Comparison QA",
-            prompt=(
-                "Image 1 is the 5-frame strip of the ORIGINAL video shot. "
-                "Image 2 is the 5-frame strip of the AI CLONED Veo shot. "
-                "Check if Image 2 follows the same action trajectory, framing, and has clean motion without severe glitches. "
-                'Return JSON ONLY: {"pass": true|false, "reason": "..."}'
-            ),
-            image_paths=[Path(shot["orig_strip"]), clone_strip],
-            temperature=0.1,
+        # In-point search + retained-window QA
+        in_point = find_best_in_point(
+            raw_mp4, Path(shot["orig_strip"]), retained_dur, use_end_frame=use_end
         )
+        trim_ss = float(in_point["trim_start_sec"])
+        raw_dur = float(in_point["raw_duration_sec"])
+        qa = _run_retained_window_qa(
+            shot=shot,
+            raw_mp4=raw_mp4,
+            trim_start_sec=trim_ss,
+            window_dur=in_point["window_dur_sec"],
+            vid_dir=vid_dir,
+            vision_client=gemini,
+            attempt_tag="try0",
+        )
+
+        # 1) Shift trim locally ($0) before any re-spend if cue offset or timing_shift diagnosed
+        if not qa["passed"] and not use_end:
+            cue_offset = float(qa.get("cue_offset_sec") or 0.0)
+            alt_ss: float | None = None
+            if qa.get("diagnosis") == "timing_shift" or abs(cue_offset) > ACTION_CUE_TOLERANCE_SEC:
+                shifted = max(0.0, min(max(0.0, raw_dur - retained_dur), trim_ss + cue_offset))
+                if abs(shifted - trim_ss) >= 0.15:
+                    alt_ss = round(shifted, 3)
+            if alt_ss is None:
+                for cand in in_point.get("candidates", [])[1:]:
+                    if abs(float(cand["trim_start_sec"]) - trim_ss) >= 0.25:
+                        alt_ss = float(cand["trim_start_sec"])
+                        break
+            if alt_ss is not None:
+                qa_shift = _run_retained_window_qa(
+                    shot=shot,
+                    raw_mp4=raw_mp4,
+                    trim_start_sec=alt_ss,
+                    window_dur=in_point["window_dur_sec"],
+                    vid_dir=vid_dir,
+                    vision_client=gemini,
+                    attempt_tag="trimshift",
+                )
+                shot["trim_shift_qa"] = qa_shift
+                if qa_shift["passed"]:
+                    trim_ss = alt_ss
+                    in_point["trim_start_sec"] = alt_ss
+                    in_point["trim_end_sec"] = round(min(raw_dur, alt_ss + in_point["window_dur_sec"]), 3)
+                    qa = qa_shift
+
+        # 2) At most ONE diagnosed retry inside Google spend cap, else flag for review
+        if not qa["passed"]:
+            diagnosis = str(qa.get("diagnosis") or "prompt_drift")
+            est_retry_usd = round(veo_req_dur * settings.cost_veo_per_sec, 4)
+            if diagnosis == "bad_still" and vertex_client is not None:
+                n_ref_imgs = 2 if (ana.get("has_main_character") and manifest.get("character_anchor_path")) else 1
+                est_retry_usd = round(
+                    est_retry_usd + settings.cost_nano_banana_3_output + n_ref_imgs * settings.cost_nano_banana_image_input,
+                    4,
+                )
+            can_afford = (google_exposure_usd(veo.ledger) + est_retry_usd) <= settings.max_google_run_cost_usd
+            if can_afford:
+                retry_mp4 = vid_dir / f"shot_{sid:03d}_retry.mp4"
+                retry_start = start_img
+                retry_end = end_img
+                retry_prompt = prompt
+
+                if diagnosis == "bad_still" and vertex_client is not None:
+                    fixed_still = kf_dir / f"shot_{sid:03d}_start_diagfix.png"
+                    if not fixed_still.exists():
+                        refs = [Path(shot["orig_start"])]
+                        anchor_p = manifest.get("character_anchor_path")
+                        if ana.get("has_main_character") and anchor_p and Path(anchor_p).exists():
+                            refs.append(Path(anchor_p))
+                        _render_nano_banana_frame(
+                            step_key=f"clone_shot_{sid:03d}_start_diagfix",
+                            stage="Clone Stage 4c: Diagnosed Still Fix (Nano Banana 3)",
+                            prompt=(
+                                f"Re-render Image 1 in {style_desc}. Remove all burned-in captions. "
+                                f"FIX DIAGNOSED ISSUE: {qa.get('reason', '')}. "
+                                + str(ana.get("start_frame_edit_prompt", ""))
+                            ),
+                            image_paths=refs,
+                            out_path=fixed_still,
+                            aspect_ratio=shot_aspect,
+                            backend=backend,
+                            vertex_client=vertex_client,
+                        )
+                    retry_start = fixed_still
+                    shot["clone_start"] = str(fixed_still)
+                elif diagnosis == "last_frame_artifact":
+                    retry_end = None
+                    use_end = False
+                    ana["use_end_frame"] = False
+                    shot["clone_end"] = None
+                else:  # prompt_drift
+                    retry_prompt = f"{prompt} FIX ACTION/CAMERA ALIGNMENT: {qa.get('reason', '')}"
+
+                if not retry_mp4.exists():
+                    veo.generate_video(
+                        step_key=f"clone_shot_{sid:03d}_veo_retry",
+                        stage=f"Clone Stage 4c: Diagnosed Veo Retry ({diagnosis})",
+                        prompt=retry_prompt,
+                        start_image_path=retry_start,
+                        end_image_path=retry_end,
+                        out_path=retry_mp4,
+                        aspect_ratio=shot_aspect,
+                        duration_sec=veo_req_dur,
+                    )
+                raw_mp4 = retry_mp4
+                in_point = find_best_in_point(
+                    raw_mp4, Path(shot["orig_strip"]), retained_dur, use_end_frame=use_end
+                )
+                trim_ss = float(in_point["trim_start_sec"])
+                qa = _run_retained_window_qa(
+                    shot=shot,
+                    raw_mp4=raw_mp4,
+                    trim_start_sec=trim_ss,
+                    window_dur=in_point["window_dur_sec"],
+                    vid_dir=vid_dir,
+                    vision_client=gemini,
+                    attempt_tag="retry",
+                )
+                shot["qa_status"] = "PASSED_DIAGNOSED_RETRY" if qa["passed"] else "FLAGGED_FOR_REVIEW"
+                shot["needs_review"] = not qa["passed"]
+            else:
+                shot["qa_status"] = "FLAGGED_FOR_REVIEW_CAP"
+                shot["needs_review"] = True
+        else:
+            shot["qa_status"] = "PASSED"
+            shot["needs_review"] = False
+
+        shot["raw_video_path"] = str(raw_mp4)
+        shot["probed_video"] = probe_video(raw_mp4)
+        shot["in_point_search"] = in_point
         shot["video_qa"] = qa
 
     (run_dir / "clone_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
+
+
+def _build_matched_original_windows(
+    *,
+    manifest: dict[str, Any],
+    norm_dir: Path,
+    w: int,
+    h: int,
+    fps: int,
+) -> Path:
+    """Extract and concatenate ONLY the matching original windows for fair side-by-side comparison."""
+    src = Path(manifest["source_video"])
+    _validate_source_video_path(src)
+    orig_parts: list[str] = []
+    for shot in manifest["shots"]:
+        sid = shot["id"]
+        s_sec = float(shot["start_sec"])
+        dur = float(shot["duration_sec"])
+        part = norm_dir / f"orig_win_{sid:03d}.mp4"
+        vf = (
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps},format=yuv420p"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-ss", f"{s_sec:.3f}", "-t", f"{dur:.3f}",
+                "-i", str(src),
+                "-vf", vf, "-an",
+                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                str(part),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        orig_parts.append(f"file '{part.as_posix()}'")
+
+    orig_concat = norm_dir / "orig_matched_concat.txt"
+    orig_concat.write_text("\n".join(orig_parts), encoding="utf-8")
+    orig_matched = norm_dir / "orig_matched_windows.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(orig_concat), "-c", "copy", str(orig_matched)],
+        capture_output=True,
+        check=True,
+    )
+    return orig_matched
 
 
 def assemble_cloned_video(
@@ -1131,101 +1953,138 @@ def assemble_cloned_video(
     manifest: dict[str, Any],
     run_dir: Path,
     side_by_side: bool = False,
-    keep_audio: bool = True,
+    keep_audio: bool = False,
+    compare_right_video: Path | None = None,
 ) -> dict[str, Any]:
-    """Retime/normalize each Veo shot to exact original shot duration, concat, and mux audio."""
-    w, h = manifest["width"], manifest["height"]
-    fps = int(round(manifest["fps"])) or 30
+    """Apply in-point (-ss/-t) trim, validate 0.90-1.10x retime without clamping, concat, and build matched side-by-side."""
+    del keep_audio  # Original audio is never muxed into cloned output; ElevenLabs narration comes from clone_audio
+    w, h = int(manifest["width"]), int(manifest["height"])
+    fps = int(round(float(manifest["fps"]))) or 30
     norm_dir = run_dir / "clone_normalized"
     norm_dir.mkdir(parents=True, exist_ok=True)
 
     concat_list = norm_dir / "concat.txt"
     lines: list[str] = []
+    clip_paths: list[Path] = []
+    cuts: list[float] = []
+    cum_t = 0.0
 
     for shot in manifest["shots"]:
         sid = shot["id"]
         target_dur = float(shot["duration_sec"])
         raw_mp4 = Path(shot["raw_video_path"])
-        raw_dur = float(shot["probed_video"]["duration_sec"]) or target_dur
+        raw_dur = float(shot["probed_video"]["duration_sec"])
         use_end = bool(shot.get("clone_end"))
 
+        in_point = shot.get("in_point_search") or {}
+        trim_ss = float(in_point.get("trim_start_sec", 0.0))
+        clip_win_dur = float(in_point.get("window_dur_sec") or (raw_dur if use_end else min(raw_dur, target_dur)))
+
+        retime = compute_retime_check(clip_win_dur, target_dur)
+        shot["assembly_retime"] = retime
+        if not retime["within_cap"]:
+            shot["needs_review"] = True
+            raise ValueError(
+                f"Shot {sid}: retime ratio {retime['retime_ratio']} ({clip_win_dur:.3f}s / {target_dur:.3f}s) "
+                f"is outside [{RETIME_CAP_MIN}, {RETIME_CAP_MAX}]. Refusing silent clamp; flagged for review."
+            )
+
+        pts_factor = target_dur / clip_win_dur
+        setpts_clause = f"setpts={pts_factor:.6f}*(PTS-STARTPTS)," if abs(pts_factor - 1.0) > 0.002 else "setpts=PTS-STARTPTS,"
+        vf = (
+            f"{setpts_clause}"
+            f"scale={w}:{h}:force_original_aspect_ratio=increase,"
+            f"crop={w}:{h},fps={fps},format=yuv420p"
+        )
+
         norm_mp4 = norm_dir / f"shot_{sid:03d}.mp4"
-        if use_end:
-            pts_factor = max(0.90, min(1.10, target_dur / max(raw_dur, 0.1)))
-            vf = (
-                f"setpts={pts_factor:.6f}*PTS,"
-                f"scale={w}:{h}:force_original_aspect_ratio=increase,"
-                f"crop={w}:{h},fps={fps},format=yuv420p"
-            )
-        else:
-            vf = (
-                f"scale={w}:{h}:force_original_aspect_ratio=increase,"
-                f"crop={w}:{h},fps={fps},format=yuv420p"
-            )
         subprocess.run(
             [
-                "ffmpeg", "-y", "-i", str(raw_mp4),
+                "ffmpeg", "-y",
+                "-ss", f"{trim_ss:.3f}", "-t", f"{clip_win_dur:.3f}",
+                "-i", str(raw_mp4),
                 "-vf", vf, "-an",
                 "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                "-t", f"{target_dur:.3f}",
                 str(norm_mp4),
             ],
             capture_output=True,
             check=True,
         )
         lines.append(f"file '{norm_mp4.as_posix()}'")
+        clip_paths.append(norm_mp4)
+        cum_t = round(cum_t + target_dur, 4)
+        cuts.append(cum_t)
 
     concat_list.write_text("\n".join(lines), encoding="utf-8")
-    silent_mp4 = run_dir / "_cloned_silent.mp4"
+    final_mp4 = run_dir / "cloned_output_silent.mp4"
     subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(silent_mp4)],
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(final_mp4)],
         capture_output=True,
         check=True,
     )
 
-    final_mp4 = run_dir / "cloned_output.mp4"
-    audio_path = manifest.get("audio_path")
-    if keep_audio and audio_path and Path(audio_path).exists():
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", str(silent_mp4), "-i", str(audio_path),
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
-                str(final_mp4),
-            ],
-            capture_output=True,
-            check=True,
-        )
-    else:
-        silent_mp4.replace(final_mp4)
+    out: dict[str, Any] = {
+        "cloned_mp4": str(final_mp4),
+        "clip_paths": [str(p) for p in clip_paths],
+        "cuts": cuts[:-1] if len(cuts) > 1 else [],
+    }
 
-    out: dict[str, Any] = {"cloned_mp4": str(final_mp4)}
-
-    if side_by_side:
-        comp_mp4 = run_dir / "comparison_side_by_side.mp4"
-        src = Path(manifest["source_video"])
-        vf_comp = (
-            f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
-            "drawtext=text='ORIGINAL':x=(w-text_w)/2:y=28:fontsize=42:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=10[left];"
-            f"[1:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
-            "drawtext=text='AI CLONE':x=(w-text_w)/2:y=28:fontsize=42:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=10[right];"
-            "[left][right]hstack=inputs=2[v]"
+    if side_by_side or compare_right_video is not None:
+        sbs_info = build_side_by_side_comparison(
+            manifest=manifest,
+            run_dir=run_dir,
+            right_panel_video=compare_right_video or final_mp4,
         )
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", str(src), "-i", str(final_mp4),
-                "-filter_complex", vf_comp,
-                "-map", "[v]", "-map", "1:a?",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                "-c:a", "aac", "-shortest",
-                str(comp_mp4),
-            ],
-            capture_output=True,
-            check=True,
-        )
-        out["comparison_mp4"] = str(comp_mp4)
+        out.update(sbs_info)
 
+    (run_dir / "clone_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return out
+
+
+def build_side_by_side_comparison(
+    *,
+    manifest: dict[str, Any],
+    run_dir: Path,
+    right_panel_video: Path,
+) -> dict[str, Any]:
+    """Render ORIGINAL (MATCHED) | AI CLONE side-by-side comparison from matching original windows."""
+    w, h = int(manifest["width"]), int(manifest["height"])
+    fps = int(round(float(manifest["fps"]))) or 30
+    norm_dir = run_dir / "clone_normalized"
+    norm_dir.mkdir(parents=True, exist_ok=True)
+    comp_mp4 = run_dir / "comparison_side_by_side.mp4"
+    orig_matched = _build_matched_original_windows(
+        manifest=manifest, norm_dir=norm_dir, w=w, h=h, fps=fps
+    )
+    # right_panel_video is comparison-only and is NEVER a generation input
+    right_panel = Path(right_panel_video)
+    if not right_panel.exists():
+        raise FileNotFoundError(f"Comparison right-panel video not found: {right_panel}")
+
+    vf_comp = (
+        f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
+        "drawtext=text='ORIGINAL (MATCHED)':x=(w-text_w)/2:y=28:fontsize=40:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=10[left];"
+        f"[1:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
+        "drawtext=text='AI CLONE':x=(w-text_w)/2:y=28:fontsize=40:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=10[right];"
+        "[left][right]hstack=inputs=2[v]"
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", str(orig_matched), "-i", str(right_panel),
+            "-filter_complex", vf_comp,
+            "-map", "[v]", "-map", "1:a?",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-c:a", "aac", "-shortest",
+            str(comp_mp4),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    return {
+        "comparison_mp4": str(comp_mp4),
+        "original_matched_mp4": str(orig_matched),
+        "comparison_right_panel": str(right_panel),
+    }
 
 
 def dry_run_clone_cost(manifest: dict[str, Any], settings: Settings) -> dict[str, Any]:
@@ -1243,14 +2102,12 @@ def dry_run_clone_cost(manifest: dict[str, Any], settings: Settings) -> dict[str
         explicit_veo = s.get("veo_duration_sec")
         if explicit_veo is not None:
             veo_dur = int(explicit_veo)
-        elif use_end:
-            veo_dur = min((4, 6, 8), key=lambda d: abs(d - dur))
-            ratio = veo_dur / max(dur, 0.1)
-            if not (0.90 <= ratio <= 1.10):
-                use_end = False
-                veo_dur = snap_veo_duration(dur, settings.vertex_veo_model)
         else:
-            veo_dur = snap_veo_duration(dur, settings.vertex_veo_model)
+            veo_dur = choose_veo_duration(dur, settings.vertex_veo_model)
+        if use_end:
+            retime = compute_retime_check(dur, float(veo_dur))
+            if not retime["within_cap"]:
+                use_end = False
         n_kf = 2 if use_end else 1
         n_inputs = 2 if bool(s.get("analysis", {}).get("has_main_character", True)) else 1
         s_kf = round(n_kf * (settings.cost_nano_banana_3_output + n_inputs * settings.cost_nano_banana_image_input), 4)

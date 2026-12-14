@@ -41,6 +41,8 @@ VEO_3_1_FAST_MODEL = "veo-3.1-fast-generate-001"
 VALID_VEO_DURATIONS = (4, 6, 8)
 REQUIRED_VEO_RESOLUTION = "720p"
 REQUIRED_VEO_ASPECT_RATIO = "9:16"
+VEO_RETIME_MIN = 0.90
+VEO_RETIME_MAX = 1.10
 
 
 class VertexAuthError(RuntimeError):
@@ -107,15 +109,86 @@ def enforce_google_cap(
         )
 
 
-def snap_veo_duration(duration_sec: float, model_id: str = VEO_3_1_FAST_MODEL) -> int:
-    """Snap shot duration to the smallest valid Veo duration (4/6/8s for Veo 3.x, 5-8s for Veo 2)."""
+def valid_veo_durations(model_id: str = VEO_3_1_FAST_MODEL) -> tuple[int, ...]:
+    """Return supported integer duration buckets for a Veo model."""
     if "veo-2" in model_id:
-        return max(5, min(8, int(round(duration_sec))))
-    if duration_sec <= 4.0:
-        return 4
-    if duration_sec <= 6.0:
-        return 6
-    return 8
+        return (5, 6, 7, 8)
+    return VALID_VEO_DURATIONS
+
+
+def validate_retime_ratio(
+    retained_source_dur: float,
+    target_edit_dur: float,
+    *,
+    min_ratio: float = VEO_RETIME_MIN,
+    max_ratio: float = VEO_RETIME_MAX,
+) -> dict[str, Any]:
+    """Compute retained_source_dur / target_edit_dur and verify 0.90-1.10x retime compliance."""
+    if target_edit_dur <= 0:
+        raise ValueError(f"target_edit_dur must be > 0, got {target_edit_dur!r}")
+    if retained_source_dur <= 0:
+        raise ValueError(f"retained_source_dur must be > 0, got {retained_source_dur!r}")
+    ratio = retained_source_dur / target_edit_dur
+    ok = (min_ratio - 1e-9) <= ratio <= (max_ratio + 1e-9)
+    return {
+        "retained_source_dur": round(retained_source_dur, 4),
+        "target_edit_dur": round(target_edit_dur, 4),
+        "retime_ratio": round(ratio, 4),
+        "within_cap": ok,
+        "cap_min": min_ratio,
+        "cap_max": max_ratio,
+    }
+
+
+def choose_veo_duration_bucket(
+    duration_sec: float,
+    model_id: str = VEO_3_1_FAST_MODEL,
+    *,
+    min_ratio: float = VEO_RETIME_MIN,
+    max_ratio: float = VEO_RETIME_MAX,
+) -> dict[str, Any]:
+    """Select the Veo duration bucket (4/6/8s) using 0.90-1.10x target/bucket tolerance.
+
+    If one or more buckets yield target_sec / bucket in [0.90, 1.10] (e.g. 4.17s -> 4s
+    because 4.17/4 = 1.0425), picks the bucket closest to 1.0 (ties favor smaller bucket).
+    Otherwise picks the smallest bucket >= duration_sec (or max bucket if longer) and
+    flags requires_trim_or_inpoint_search=True so the caller trims via -ss/-t rather than
+    silently stretching outside 0.90-1.10x.
+    """
+    buckets = valid_veo_durations(model_id)
+    target = max(0.0, float(duration_sec))
+    in_range = [
+        (abs((target / b) - 1.0), b)
+        for b in buckets
+        if (min_ratio - 1e-9) <= (target / b) <= (max_ratio + 1e-9)
+    ]
+    if in_range:
+        in_range.sort(key=lambda item: (round(item[0], 9), item[1]))
+        bucket = in_range[0][1]
+        return {
+            "target_sec": round(target, 4),
+            "bucket_sec": bucket,
+            "ratio": round(target / bucket, 4),
+            "in_retime_tolerance": True,
+            "requires_trim_or_inpoint_search": False,
+            "valid_buckets": buckets,
+        }
+
+    covering = [b for b in buckets if b >= target - 1e-9]
+    bucket = covering[0] if covering else buckets[-1]
+    return {
+        "target_sec": round(target, 4),
+        "bucket_sec": bucket,
+        "ratio": round(target / bucket, 4) if bucket else 0.0,
+        "in_retime_tolerance": False,
+        "requires_trim_or_inpoint_search": True,
+        "valid_buckets": buckets,
+    }
+
+
+def snap_veo_duration(duration_sec: float, model_id: str = VEO_3_1_FAST_MODEL) -> int:
+    """Snap target duration to valid Veo bucket (4/6/8s for Veo 3.x) with 0.90-1.10x tolerance."""
+    return int(choose_veo_duration_bucket(duration_sec, model_id)["bucket_sec"])
 
 
 def validate_veo_payload(payload: dict[str, Any]) -> None:
@@ -283,6 +356,8 @@ def _probe_model_get(
                 "model": model_id,
                 "location": location,
                 "available": True,
+                "verified": True,
+                "status": "VERIFIED",
                 "http_status": 200,
                 "checked_url": url,
                 "resource_name": data.get("name", ""),
@@ -294,6 +369,8 @@ def _probe_model_get(
         "model": model_id,
         "location": location,
         "available": False,
+        "verified": False,
+        "status": "UNVERIFIED",
         "http_status": last_status,
         "checked_url": urls[-1],
         "error": last_detail,
@@ -309,6 +386,8 @@ def check_vertex_access(
     """Zero-spend check of local ADC credentials, project ID, and Vertex endpoint/model availability.
 
     Performs GET metadata requests only and never submits any paid generation job.
+    Explicitly verifies configured models (including vision QA model) and flags unverified
+    models rather than assuming any model ID exists.
     """
     cfg = settings or Settings()
     result: dict[str, Any] = {
@@ -318,6 +397,7 @@ def check_vertex_access(
         "auth_method": "",
         "endpoints": {},
         "models": {},
+        "unverified_models": [],
         "errors": [],
     }
 
@@ -349,6 +429,25 @@ def check_vertex_access(
         result["endpoints"][veo_loc] = {"reachable": False, "error": str(exc), "url": loc_url}
         result["errors"].append(f"Vertex endpoint {veo_loc} request failed: {exc}")
 
+    # Verify vision location if different from veo_loc and global
+    vision_loc = cfg.vertex_vision_location
+    if vision_loc not in (veo_loc, cfg.vertex_global_location):
+        vis_url = f"{vertex_base_url(vision_loc)}/projects/{project_id}/locations/{vision_loc}"
+        try:
+            v_resp = requests.get(vis_url, headers=headers, timeout=timeout_sec)
+            result["endpoints"][vision_loc] = {
+                "reachable": v_resp.status_code == 200,
+                "http_status": v_resp.status_code,
+                "url": vis_url,
+            }
+            if v_resp.status_code != 200:
+                result["errors"].append(
+                    f"Vertex endpoint {vision_loc} returned HTTP {v_resp.status_code}: {v_resp.text[:200]}"
+                )
+        except requests.RequestException as exc:
+            result["endpoints"][vision_loc] = {"reachable": False, "error": str(exc), "url": vis_url}
+            result["errors"].append(f"Vertex endpoint {vision_loc} request failed: {exc}")
+
     # Verify global Vertex AI endpoint reachability
     global_loc = cfg.vertex_global_location
     global_url = f"{vertex_base_url(global_loc)}/projects/{project_id}/locations/{global_loc}"
@@ -378,8 +477,9 @@ def check_vertex_access(
         )
         result["models"]["nano_banana_3"] = nano_info
         if not nano_info["available"]:
+            result["unverified_models"].append(cfg.vertex_nano_banana_model)
             result["errors"].append(
-                f"Model '{cfg.vertex_nano_banana_model}' is unavailable on Vertex '{cfg.vertex_global_location}' "
+                f"Model '{cfg.vertex_nano_banana_model}' is unverified/unavailable on Vertex '{cfg.vertex_global_location}' "
                 f"(HTTP {nano_info.get('http_status')}). Stop and report; fallback "
                 f"'{cfg.vertex_nano_banana_fallback_model}' requires explicit user approval."
             )
@@ -393,9 +493,26 @@ def check_vertex_access(
         )
         result["models"]["veo_3_1_fast"] = veo_info
         if not veo_info["available"]:
+            result["unverified_models"].append(cfg.vertex_veo_model)
             result["errors"].append(
-                f"Model '{cfg.vertex_veo_model}' is unavailable on Vertex '{cfg.vertex_veo_location}' "
+                f"Model '{cfg.vertex_veo_model}' is unverified/unavailable on Vertex '{cfg.vertex_veo_location}' "
                 f"(HTTP {veo_info.get('http_status')})."
+            )
+
+        vision_info = _probe_model_get(
+            token=token,
+            project_id=project_id,
+            location=cfg.vertex_vision_location,
+            model_id=cfg.vertex_vision_model,
+            timeout_sec=timeout_sec,
+        )
+        result["models"]["vision"] = vision_info
+        if not vision_info["available"]:
+            result["unverified_models"].append(cfg.vertex_vision_model)
+            result["errors"].append(
+                f"Vision/QA model '{cfg.vertex_vision_model}' is unverified/unavailable on Vertex "
+                f"'{cfg.vertex_vision_location}' (HTTP {vision_info.get('http_status')}). "
+                "Set VERTEX_VISION_MODEL to a verified model ID."
             )
 
     result["ok"] = len(result["errors"]) == 0
@@ -415,6 +532,123 @@ class VertexClient:
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         }, project_id
+
+    def generate_json(
+        self,
+        *,
+        step_key: str,
+        stage: str,
+        prompt: str,
+        image_paths: list[Path] | None = None,
+        temperature: float = 0.2,
+        model_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Run multimodal Vision/JSON analysis or QA via Vertex AI using ADC (no API key)."""
+        model = model_id or self.settings.vertex_vision_model
+        location = self.settings.vertex_vision_location
+        refs = image_paths or []
+        parts: list[dict[str, Any]] = [{"text": prompt}]
+        for img_path in refs:
+            parts.append(_encode_gemini_image_part(img_path))
+
+        payload = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "temperature": temperature,
+                "responseMimeType": "application/json",
+            },
+        }
+        p_hash = hash_payload(
+            {
+                "provider": "vertex_gemini",
+                "location": location,
+                "model": model,
+                "prompt": prompt,
+                "images": [str(p) for p in refs],
+            }
+        )
+        est_usd = self.settings.cost_gemini_flash_estimate_per_call
+        enforce_google_cap(self.ledger, self.settings, step_key=step_key, estimated_usd=est_usd)
+        entry = self.ledger.reserve(
+            step_key=step_key,
+            stage=stage,
+            provider="vertex_gemini",
+            model_id=model,
+            payload_hash=p_hash,
+            estimated_usd=est_usd,
+        )
+        if entry.status == "COMPLETED":
+            return entry.output_meta.get("parsed", {})
+
+        headers, project_id = self._auth_headers()
+        url = vertex_model_url(project_id, location, model, action="generateContent")
+        try:
+            resp = None
+            for attempt in range(3):
+                resp = requests.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=(self.settings.submit_timeout_sec, 600),
+                )
+                if resp.status_code in (429, 503) and attempt < 2:
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                break
+            assert resp is not None
+
+            if resp.status_code == 404:
+                self.ledger.release(entry, f"HTTP 404 model unverified/unavailable: {resp.text[:300]}")
+                raise ModelUnavailableError(
+                    f"Vertex vision/QA model '{model}' is unverified/unavailable at '{location}' (HTTP 404). "
+                    "Set VERTEX_VISION_MODEL to a verified model ID."
+                )
+            if 400 <= resp.status_code < 500:
+                self.ledger.release(entry, f"HTTP {resp.status_code}: {resp.text[:300]}")
+                resp.raise_for_status()
+            if resp.status_code >= 500:
+                self.ledger.mark_unknown(entry, f"HTTP {resp.status_code}: {resp.text[:300]}")
+                raise ReconciliationRequiredError(
+                    f"Vertex 5xx on '{step_key}'. Marked UNKNOWN (entry={entry.entry_id})."
+                )
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            self.ledger.mark_unknown(entry, f"Vertex vision request error: {exc}")
+            raise ReconciliationRequiredError(
+                f"Network/timeout error on '{step_key}'. Marked UNKNOWN (entry={entry.entry_id})."
+            ) from exc
+
+        data = resp.json()
+        usage = data.get("usageMetadata", {})
+        in_tok = int(usage.get("promptTokenCount", 0) or 0)
+        out_tok = int(usage.get("candidatesTokenCount", 0) or 0)
+        actual_usd = max((in_tok * 0.75 + out_tok * 3.75) / 1_000_000, 0.0001)
+
+        raw_text = ""
+        for cand in data.get("candidates", []):
+            for part in cand.get("content", {}).get("parts", []):
+                if "text" in part and part["text"]:
+                    raw_text += str(part["text"])
+        cleaned = raw_text.strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            cleaned = "\n".join(lines).strip()
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            self.ledger.release(entry, f"Vertex vision returned invalid JSON: {cleaned[:240]}")
+            raise RuntimeError(f"Vertex vision returned invalid JSON for {step_key}: {exc}") from exc
+
+        self.ledger.commit(
+            entry,
+            actual_usd=actual_usd,
+            billed_units=f"{in_tok}in/{out_tok}out tok",
+            output_meta={"parsed": parsed, "usage": usage, "location": location},
+        )
+        return parsed
 
     def generate_image(
         self,

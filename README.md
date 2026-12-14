@@ -4,9 +4,15 @@ Phase 0 CLI prototype implementing [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Setup
 
-1. Copy `.env.example` to `.env` and fill in `GEMINI_API_KEY`, `FAL_KEY`, and `ELEVENLABS_API_KEY`.
-2. Ensure `ffmpeg` and `ffprobe` are installed and on `PATH`.
-3. Install Python dependencies:
+1. Copy `.env.example` to `.env`:
+   - **Standard Explainer Mode (`phase0-test` / `run`):** fill in `GEMINI_API_KEY`, `FAL_KEY`, and `ELEVENLABS_API_KEY`.
+   - **Clone Mode (`clone`):** uses local **Google Cloud Vertex AI Application Default Credentials (ADC)** — no `GEMINI_API_KEY` or `FAL_KEY` required (`fal` is disabled for Clone Mode). Run `gcloud auth application-default login` locally and set `VERTEX_PROJECT_ID` (or `GOOGLE_CLOUD_PROJECT`). Add `ELEVENLABS_API_KEY` when generating Clone Mode narration (`src/clone_audio.py`).
+2. Verify zero-spend Vertex AI ADC, project ID, and model/endpoint access before any paid Clone Mode calls:
+   ```powershell
+   python -m src.vertex_client
+   ```
+3. Ensure `ffmpeg` and `ffprobe` are installed and on `PATH`.
+4. Install Python dependencies (`pip install google-auth` recommended for Vertex ADC):
    ```powershell
    pip install -r requirements.txt
    ```
@@ -46,8 +52,24 @@ If every beat has a supplied clip or still, Cloudflare credentials are optional.
 When fal.ai credits are available, omit `--free-visuals` and use a fresh run ID
 to return to the paid image, continuity, motion, and QA stages.
 
+### Clone Mode (Vertex AI ADC Only: `plan-only -> approval gate -> pilot`)
+
+Clone Mode routes **exclusively** through Google Cloud Vertex AI via local ADC (`gemini-nano-banana-3` on `global`, `veo-3.1-fast-generate-001` on `us-central1` at `720p` / `9:16` / `4|6|8s` / `generateAudio: false`, and configurable `VERTEX_VISION_MODEL` for QA). `fal`, Kling, H3 Max, and LTX are removed from Clone Mode. Full-run Google spend is capped at `$6.00` (`MAX_GOOGLE_RUN_COST_USD`); ElevenLabs narration (`src/clone_audio.py`) is tracked separately.
+
+1. **Zero-spend plan & reference extraction (`--plan-only`):**
+   ```powershell
+   python main.py clone --input "<source_video.mp4>" --pilot --plan-only
+   ```
+   Probes exact rational timebase, detects real transitions (`hard_cut` / `dissolve` / `wipe` / `continuous_move`), extracts reference PNGs (with `source_frame_index` and burned-in caption removal flags), and writes `runs/<run_id>/pilot_manifest.json` with zero paid calls.
+2. **Review & Approval Gate -> Pilot Execution (`--pilot --approve`):**
+   Review/edit prompts in `pilot_manifest.json`, then run `--pilot` (stops after keyframes + cost estimate for approval; pass `--approve` to authorize Veo 3.1 Fast generation and silent+narration assembly):
+   ```powershell
+   python main.py clone --input "<source_video.mp4>" --run-id <run_id> --pilot
+   python main.py clone --input "<source_video.mp4>" --run-id <run_id> --pilot --approve --side-by-side
+   ```
+
 ### Other Commands
-- `python main.py clone --input <video.mp4> --dry-run` — Segment a source video (`4s–8s` takes), analyze with Gemini Vision, and print Nano Banana + Veo Fast cost estimates.
-- `python main.py clone --input <video.mp4> --side-by-side` — Clone a video using Google-only Nano Banana + Veo Fast (`veo-3.1-fast-generate-001`) and export `cloned_output.mp4` + `comparison_side_by_side.mp4`.
-- `python main.py reconcile --run-id <run_id>` — Reconcile any `UNKNOWN` / `IN_PROGRESS` provider jobs before resuming.
+- `python -m src.vertex_client` — Zero-spend check of local ADC credentials, GCP project ID, and Vertex AI endpoint/model availability.
+- `python main.py clone --input <video.mp4> --dry-run` — Preview Clone Mode cost estimates without paid calls.
+- `python main.py reconcile --run-id <run_id>` — Resume `SUBMITTED` Vertex/fal jobs or reconcile `UNKNOWN` entries before retrying.
 - `python main.py report --run-id <run_id>` — Print per-request cost ledger, billed seconds, usable footage share, and timing summary.

@@ -100,6 +100,12 @@ class Settings:
     vertex_veo_model: str = field(
         default_factory=lambda: os.getenv("VERTEX_VEO_MODEL", "veo-3.1-fast-generate-001")
     )
+    vertex_vision_location: str = field(
+        default_factory=lambda: os.getenv("VERTEX_VISION_LOCATION", "us-central1")
+    )
+    vertex_vision_model: str = field(
+        default_factory=lambda: os.getenv("VERTEX_VISION_MODEL", "gemini-2.5-flash")
+    )
     elevenlabs_model: str = field(
         default_factory=lambda: os.getenv("ELEVENLABS_MODEL", "eleven_flash_v2_5")
     )
@@ -153,7 +159,11 @@ class Settings:
         require_gemini: bool = True,
         require_fal: bool = True,
         require_elevenlabs: bool = True,
+        clone_mode: bool = False,
     ) -> list[str]:
+        if clone_mode:
+            require_gemini = False
+            require_fal = False
         missing = []
         if require_gemini and not self.gemini_api_key:
             missing.append("GEMINI_API_KEY")

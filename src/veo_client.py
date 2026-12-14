@@ -15,11 +15,26 @@ from src.ledger import CostLedger, LedgerEntry, ReconciliationRequiredError, has
 from src.vertex_client import (
     REQUIRED_VEO_ASPECT_RATIO,
     REQUIRED_VEO_RESOLUTION,
+    VEO_RETIME_MAX,
+    VEO_RETIME_MIN,
     VertexClient,
+    choose_veo_duration_bucket,
     enforce_google_cap,
     snap_veo_duration,
+    validate_retime_ratio,
     validate_veo_payload,
 )
+
+__all__ = [
+    "VeoClient",
+    "build_veo_payload",
+    "choose_veo_duration_bucket",
+    "snap_veo_duration",
+    "validate_retime_ratio",
+    "validate_veo_payload",
+    "VEO_RETIME_MIN",
+    "VEO_RETIME_MAX",
+]
 
 GEMINI_V1BETA_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
