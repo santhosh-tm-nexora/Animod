@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from fractions import Fraction
 from pathlib import Path
@@ -36,10 +37,10 @@ PILOT_WORLD_BIBLE: dict[str, Any] = {
     "main_subject": (
         "Man with a beard wearing a white and blue striped polo shirt, blue jeans, and red-and-white sneakers"
     ),
-    "recurring_props": "Clear glass bottle with real brand label; red-covered dining table",
+    "recurring_props": "One small glass contour bottle with a red label (no brand text); red-covered dining table",
     "environment": (
-        "Green suburban lawn and suburban neighborhood houses under a dark tornado funnel sky; "
-        "blue dining room interior with red-covered table"
+        "Green suburban lawn and suburban houses under a tornado funnel sky; wide street with funnel behind one bare tree, "
+        "white house siding and wall edge transitioning into a blue dining room with a red-covered table"
     ),
     "anchor_source_test_id": "T3",
     "anchor_role": "original_derived_character_anchor",
@@ -53,23 +54,28 @@ PILOT_SHOT_SPECS: list[dict[str, Any]] = [
         "end_sec": 10.40,
         "veo_duration_sec": 4,
         "has_main_character": True,
+        "attach_character_anchor": False,
+        "character_anchor_reason": (
+            "Start frame already frames the lying man near-overhead before he exits upward; "
+            "attaching a standing anchor is unnecessary and could conflict with the lying overhead pose."
+        ),
+        "new_subject_partway": False,
         "use_end_frame": False,
         "camera_motion": (
-            "One continuous shot, no cuts: starts near overhead framing the man on the suburban lawn, "
-            "then tilts upward smoothly from the figure to the suburban houses and towering tornado funnel."
+            "One continuous shot, no cuts: immediately from frame 1, camera rises and tilts up from a near-overhead view "
+            "of the lying man so he leaves the bottom of frame while suburban houses and the tornado funnel fill the view."
         ),
         "action_prompt": (
-            "One continuous shot, no cuts. Starts near overhead looking down at the bearded man in a white and blue "
-            "striped polo shirt, blue jeans, and red-and-white sneakers standing on the green suburban lawn, then "
-            "tilts smoothly upward past the suburban neighborhood houses to reveal the rotating tornado funnel in "
-            "the storm sky above."
+            "One continuous shot, no cuts. Immediately begins rising and tilting upward from a near-overhead angle on the "
+            "bearded man lying on the green lawn (white and blue striped polo shirt, blue jeans, red-and-white sneakers); "
+            "within the first 1.5 seconds he exits frame below as the camera tilts up so suburban houses and a dark "
+            "tornado funnel fill the view."
         ),
         "start_frame_edit_prompt": (
             "Re-render Image 1 in photorealistic live-action cinema style. "
-            "Image 2 is the canonical character identity anchor: preserve that exact man (beard, white and blue "
-            "striped polo shirt, blue jeans, red-and-white sneakers). Remove all burned-in captions, subtitles, "
-            "emojis, and text overlays cleanly, reconstructing the underlying suburban lawn and scene. "
-            "Preserve exact near-overhead camera angle, figure pose, and spatial composition."
+            "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, reconstructing the underlying "
+            "green lawn and scene. Preserve exact near-overhead camera angle, lying man's pose/clothing, and spatial composition. "
+            "No brand text."
         ),
     },
     {
@@ -79,23 +85,29 @@ PILOT_SHOT_SPECS: list[dict[str, Any]] = [
         "end_sec": 17.73,
         "veo_duration_sec": 4,
         "has_main_character": True,
+        "attach_character_anchor": True,
+        "character_anchor_reason": (
+            "Man stands partially behind the upright bottle in the background; attaching the original-derived "
+            "character anchor solves face/striped-polo continuity with T3."
+        ),
+        "new_subject_partway": False,
         "use_end_frame": False,
         "camera_motion": (
-            "One continuous shot, no cuts: tracks the clear glass bottle with real brand label as it tips, lifts, "
-            "and rotates across the suburban lawn in the exact screen direction of the reference."
+            "One continuous shot, no cuts: immediately tracks the small glass contour bottle with a red label upright "
+            "near center as it tips and lifts off in front of the man."
         ),
         "action_prompt": (
-            "One continuous shot, no cuts. Focused on the clear glass bottle with a real brand label: the glass "
-            "bottle tips over, lifts upward off the ground, and rotates continuously as it flies over the green "
-            "suburban lawn in the exact screen direction of the original window, while keeping the bearded man in the "
-            "white and blue striped polo shirt, blue jeans, and red-and-white sneakers consistent in frame."
+            "One continuous shot, no cuts. Starting immediately in the retained window: one small glass contour bottle "
+            "with a red label (no brand text) stands upright near center with the bearded man in a white and blue striped "
+            "polo shirt behind it; the bottle immediately tips over and lifts off upward across the frame in the exact "
+            "screen direction of the reference. No brand text."
         ),
         "start_frame_edit_prompt": (
             "Re-render Image 1 in photorealistic live-action cinema style. "
-            "Image 2 is the canonical character identity anchor: preserve that exact man (beard, white and blue "
-            "striped polo shirt, blue jeans, red-and-white sneakers) wherever visible, and preserve the clear glass "
-            "bottle with a real brand label on the suburban lawn. Remove all burned-in captions, subtitles, emojis, "
-            "and text overlays cleanly, reconstructing the underlying scene. Preserve exact camera angle and object placement."
+            "Image 2 is the canonical character identity anchor: preserve the bearded man in the white and blue striped "
+            "polo shirt behind the bottle. Preserve the one small glass contour bottle with a plain red label (no brand text) "
+            "upright near center. Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, "
+            "reconstructing the underlying scene. Preserve exact camera angle and spatial layout."
         ),
     },
     {
@@ -105,37 +117,64 @@ PILOT_SHOT_SPECS: list[dict[str, Any]] = [
         "end_sec": 25.90,
         "veo_duration_sec": 6,
         "has_main_character": True,
+        "attach_character_anchor": False,
+        "character_anchor_reason": (
+            "Exterior start frame shows the wide street, bare tree, and tornado funnel without the man "
+            "(new_subject_partway=True, man enters ~f741 inside the blue dining room); do NOT attach character anchor "
+            "to the exterior start frame—attach it only on the split View B / end-frame option."
+        ),
+        "new_subject_partway": True,
+        "subject_entry_frame": 741,
+        "subject_entry_note": (
+            "Man enters the blue dining room around frame ~741; not visible in the exterior start frame."
+        ),
         "use_end_frame": False,
         "camera_motion": (
-            "One continuous shot, no cuts: exterior camera move approaching the suburban house and passing into/revealing "
-            "the blue dining room with the red-covered table."
+            "One continuous shot, no cuts: immediately sweeps from the wide street with the funnel behind one bare tree, "
+            "along white siding and over a wall edge into a blue dining room with a red-covered table as a man runs in."
         ),
         "action_prompt": (
-            "One continuous shot, no cuts. Exterior camera move advancing toward the suburban house and seamlessly "
-            "revealing the blue dining room interior with the red-covered dining table and the bearded man in the "
-            "white and blue striped polo shirt, blue jeans, and red-and-white sneakers."
+            "One continuous shot, no cuts. Immediately sweeps forward from the wide suburban street with a tornado funnel "
+            "behind one bare tree, gliding fast along white house siding and over a wall edge straight into a blue dining "
+            "room with a red-covered table, where the bearded man in a white and blue striped polo shirt, blue jeans, and "
+            "red-and-white sneakers runs in partway through. No brand text."
         ),
         "start_frame_edit_prompt": (
             "Re-render Image 1 in photorealistic live-action cinema style. "
-            "Image 2 is the canonical character identity anchor: preserve that exact man (beard, white and blue "
-            "striped polo shirt, blue jeans, red-and-white sneakers). Remove all burned-in captions, subtitles, "
-            "emojis, and text overlays cleanly, reconstructing the underlying exterior/interior architecture. "
-            "Preserve exact framing, blue dining room walls, red-covered table, and spatial layout."
+            "Preserve the wide street, the tornado funnel behind one bare tree, and the white house siding edge. "
+            "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, reconstructing the underlying "
+            "street/house geometry. No brand text."
         ),
-        "matched_views_fallback": {
-            "description": (
-                "If one continuous Veo take cannot cleanly connect the exterior move and blue dining room reveal in QA, "
-                "plan two matched views joined by a window/wall transition in assembly."
-            ),
-            "view_a_prompt": (
-                "One continuous shot, no cuts. Exterior camera move advancing along the suburban house exterior "
-                "toward the wall/window transition under storm daylight."
-            ),
-            "view_b_prompt": (
-                "One continuous shot, no cuts. Reveal inside the blue dining room showing the red-covered table and "
-                "the bearded man in a white and blue striped polo shirt, blue jeans, and red-and-white sneakers."
-            ),
-            "assembly_transition": "wipe",
+        "t8_split_and_end_frame_options": {
+            "flag": "new_subject_partway",
+            "subject_entry_frame": 741,
+            "proposed_split": {
+                "description": (
+                    "Split T8 into two matched views joined in assembly if a single take fails continuity: "
+                    "View A covers the exterior sweep (wide street, bare tree + funnel, white siding up to wall edge); "
+                    "View B covers the blue dining room (red-covered table) with the man running in around f741 "
+                    "(attaching character_anchor on View B)."
+                ),
+                "view_a_prompt": (
+                    "One continuous shot, no cuts. Immediately sweeps from the wide street with tornado funnel behind "
+                    "one bare tree along white house siding toward the wall edge. No brand text."
+                ),
+                "view_b_prompt": (
+                    "One continuous shot, no cuts. Inside the blue dining room with a red-covered table as the bearded "
+                    "man in a white and blue striped polo shirt, blue jeans, and red-and-white sneakers runs into frame. "
+                    "No brand text."
+                ),
+                "view_b_attach_character_anchor": True,
+                "assembly_transition": "wipe",
+            },
+            "end_frame_option": {
+                "description": (
+                    "Alternative single-take end-frame guidance using an original-derived interior frame of the "
+                    "blue dining room with red-covered table and entering man (only if 0.90-1.10x retime holds)."
+                ),
+                "use_end_frame": True,
+                "end_frame_attach_character_anchor": True,
+            },
         },
     },
 ]
@@ -199,29 +238,78 @@ def _extract_frame_by_index(video_path: Path, frame_idx: int, out_path: Path) ->
     return out_path
 
 
-def _extract_strip_by_frames(
+def _cleanup_temp_files(work_dir: Path) -> None:
+    """Remove temporary _tmp_* directories and _strip_* files inside work_dir."""
+    if not work_dir.exists():
+        return
+    for p in list(work_dir.glob("_tmp_*")):
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+    for p in list(work_dir.glob("_strip_*")):
+        if p.is_file():
+            p.unlink(missing_ok=True)
+
+
+def _extract_frames_single_pass(
     video_path: Path,
     frame_indices: list[int],
-    out_strip: Path,
-    prefix: str = "_strip",
-) -> Path:
-    """Extract exact zero-based frame indices and stitch them horizontally into out_strip."""
+    work_dir: Path,
+) -> dict[int, Image.Image]:
+    """Extract all requested zero-based frame indices in ONE FFmpeg pass, verify counts, and delete temps."""
     _validate_source_video_path(video_path)
-    tmp_dir = out_strip.parent / "_tmp_strip"
+    unique_sorted = sorted(set(int(f) for f in frame_indices))
+    if not unique_sorted:
+        return {}
+    if unique_sorted[0] < 0:
+        raise ValueError(f"Frame indices must be >= 0, got {unique_sorted[0]}")
+
+    tmp_dir = work_dir / "_tmp_single_pass"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    imgs: list[Image.Image] = []
-    for idx, f_idx in enumerate(frame_indices):
-        fp = tmp_dir / f"{prefix}_{idx}_f{f_idx:06d}.png"
-        if not fp.exists():
-            _extract_frame_by_index(video_path, f_idx, fp)
-        with Image.open(fp) as im:
-            imgs.append(im.convert("RGB"))
-    w0, h0 = imgs[0].size
-    canvas = Image.new("RGB", (w0 * len(imgs), h0))
-    for i_im, im in enumerate(imgs):
+
+    select_expr = "+".join(f"eq(n\\,{f})" for f in unique_sorted)
+    out_pattern = tmp_dir / "f_%06d.png"
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(video_path),
+                "-vf", f"select='{select_expr}'",
+                "-vsync", "0", str(out_pattern),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        extracted_files = sorted(tmp_dir.glob("f_*.png"))
+        if len(extracted_files) != len(unique_sorted):
+            raise RuntimeError(
+                f"Single-pass extraction count mismatch for {video_path}: "
+                f"expected {len(unique_sorted)} frames {unique_sorted}, got {len(extracted_files)} files"
+            )
+        images: dict[int, Image.Image] = {}
+        for f_idx, fp in zip(unique_sorted, extracted_files):
+            with Image.open(fp) as im:
+                images[f_idx] = im.convert("RGB")
+        return images
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _cleanup_temp_files(work_dir)
+
+
+def _stitch_horizontal_strip(
+    frames: list[Image.Image],
+    out_strip: Path,
+) -> Path:
+    """Stitch PIL RGB images horizontally and verify the saved strip file."""
+    w0, h0 = frames[0].size
+    canvas = Image.new("RGB", (w0 * len(frames), h0))
+    for i_im, im in enumerate(frames):
         canvas.paste(im, (i_im * w0, 0))
     out_strip.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_strip)
+    if not out_strip.exists() or out_strip.stat().st_size == 0:
+        raise RuntimeError(f"Saved strip PNG is missing or empty: {out_strip}")
     return out_strip
 
 
@@ -233,25 +321,24 @@ def _extract_strip_window(
     num_frames: int = 5,
     prefix: str = "win",
 ) -> Path:
-    """Extract evenly spaced frames within [start_sec, end_sec] and stitch horizontally."""
+    """Extract evenly spaced frames within [start_sec, end_sec] and stitch horizontally, cleaning temp files."""
     dur = max(0.05, end_sec - start_sec)
-    tmp_dir = out_strip.parent / "_tmp_strip"
+    tmp_dir = out_strip.parent / f"_tmp_strip_{prefix}"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     imgs: list[Image.Image] = []
-    for idx in range(num_frames):
-        frac = 0.0 if num_frames == 1 else idx / (num_frames - 1)
-        ts = min(end_sec, start_sec + dur * (0.04 + 0.92 * frac))
-        fp = tmp_dir / f"{prefix}_{idx}.png"
-        _extract_frame(video_path, ts, fp)
-        with Image.open(fp) as im:
-            imgs.append(im.convert("RGB"))
-    w0, h0 = imgs[0].size
-    canvas = Image.new("RGB", (w0 * len(imgs), h0))
-    for i_im, im in enumerate(imgs):
-        canvas.paste(im, (i_im * w0, 0))
-    out_strip.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out_strip)
-    return out_strip
+    try:
+        for idx in range(num_frames):
+            frac = 0.0 if num_frames == 1 else idx / (num_frames - 1)
+            ts = min(end_sec, start_sec + dur * (0.04 + 0.92 * frac))
+            fp = tmp_dir / f"{prefix}_{idx}.png"
+            _extract_frame(video_path, ts, fp)
+            with Image.open(fp) as im:
+                imgs.append(im.convert("RGB"))
+        return _stitch_horizontal_strip(imgs, out_strip)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _cleanup_temp_files(out_strip.parent)
 
 
 def probe_video_exact(video_path: Path) -> dict[str, Any]:
@@ -680,7 +767,7 @@ def plan_pilot_clone(
     transitions = detected["transitions"]
     source_edit_validation = validate_source_edit(segments, total_frames, transitions=transitions)
 
-    # 2. Extract original-derived character anchor from T3 reference window
+    # 2. Extract original-derived character anchor from T3 reference window (single-pass alongside T3 or on demand)
     refs_dir = run_dir / "pilot_refs"
     refs_dir.mkdir(parents=True, exist_ok=True)
     t3_spec = PILOT_SHOT_SPECS[0]
@@ -688,8 +775,6 @@ def plan_pilot_clone(
     t3_ef = _sec_to_frame(t3_spec["end_sec"], fps_num, fps_den, total_frames)
     anchor_frame_idx = min(total_frames - 1, max(t3_sf, t3_sf + min(8, (t3_ef - t3_sf) // 4)))
     orig_anchor_png = refs_dir / f"original_character_anchor_f{anchor_frame_idx:06d}.png"
-    if not orig_anchor_png.exists():
-        _extract_frame_by_index(source_video, anchor_frame_idx, orig_anchor_png)
 
     anchor_edit_prompt = (
         f"Re-render Image 1 in {style_desc}. "
@@ -698,13 +783,14 @@ def plan_pilot_clone(
         "High detail, consistent natural daylight, no text."
     )
 
-    # 3. Extract exact reference PNGs and build generation_plan for T3, T5, T8
+    # 3. Extract exact reference PNGs (ONE ffmpeg pass per take) and build generation_plan for T3, T5, T8
     takes: list[dict[str, Any]] = []
     pilot_reference_windows: list[dict[str, Any]] = []
     total_veo_sec = 0
     total_veo_cost = 0.0
-    still_count_total = 1  # canonical character anchor derived from original frame
-    total_still_cost = NANO_BANANA_3_1K_COST_USD
+    needs_any_anchor = any(bool(s.get("attach_character_anchor", False)) for s in PILOT_SHOT_SPECS)
+    still_count_total = 1 if needs_any_anchor else 0
+    total_still_cost = NANO_BANANA_3_1K_COST_USD if needs_any_anchor else 0.0
 
     for spec in PILOT_SHOT_SPECS:
         tid = spec["test_id"]
@@ -743,27 +829,52 @@ def plan_pilot_clone(
         strip_png = t_dir / f"{tid}_strip.png"
         dense_strip_png = t_dir / f"{tid}_dense_action_strip.png"
 
-        if not start_png.exists():
-            _extract_frame_by_index(source_video, sf, start_png)
-        if not mid_png.exists():
-            _extract_frame_by_index(source_video, mid_frame, mid_png)
-        if not end_png.exists():
-            _extract_frame_by_index(source_video, last_included, end_png)
-
         strip_indices = [
             min(last_included, sf + int(round((last_included - sf) * frac)))
             for frac in (0.0, 0.25, 0.50, 0.75, 1.0)
         ]
-        if not strip_png.exists():
-            _extract_strip_by_frames(source_video, strip_indices, strip_png, prefix=f"{tid}_5s")
-
-        # Dense 7-frame action strip covering the core action cues (~0.25-0.3s spacing)
         dense_indices = [
             min(last_included, sf + int(round((last_included - sf) * frac)))
             for frac in (0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.92)
         ]
-        if not dense_strip_png.exists():
-            _extract_strip_by_frames(source_video, dense_indices, dense_strip_png, prefix=f"{tid}_dense")
+
+        expected_indices = [sf, mid_frame, last_included] + strip_indices + dense_indices
+        if tid == "T3" and not orig_anchor_png.exists():
+            expected_indices.append(anchor_frame_idx)
+
+        need_extract = (
+            not start_png.exists()
+            or not mid_png.exists()
+            or not end_png.exists()
+            or not strip_png.exists()
+            or not dense_strip_png.exists()
+            or (tid == "T3" and not orig_anchor_png.exists())
+        )
+        if need_extract:
+            frame_map = _extract_frames_single_pass(source_video, expected_indices, t_dir)
+            if set(expected_indices) - set(frame_map.keys()):
+                raise RuntimeError(f"Missing extracted frames for {tid}: {sorted(set(expected_indices) - set(frame_map.keys()))}")
+            if tid == "T3" and not orig_anchor_png.exists():
+                frame_map[anchor_frame_idx].save(orig_anchor_png)
+            if not start_png.exists():
+                frame_map[sf].save(start_png)
+            if not mid_png.exists():
+                frame_map[mid_frame].save(mid_png)
+            if not end_png.exists():
+                frame_map[last_included].save(end_png)
+            if not strip_png.exists():
+                _stitch_horizontal_strip([frame_map[i] for i in strip_indices], strip_png)
+            if not dense_strip_png.exists():
+                _stitch_horizontal_strip([frame_map[i] for i in dense_indices], dense_strip_png)
+
+        _cleanup_temp_files(t_dir)
+        # Verify all expected output files exist and are non-empty
+        required_pngs = [start_png, mid_png, end_png, strip_png, dense_strip_png]
+        if tid == "T3":
+            required_pngs.append(orig_anchor_png)
+        for req_p in required_pngs:
+            if not req_p.exists() or req_p.stat().st_size == 0:
+                raise RuntimeError(f"Extracted PNG verification failed for {tid}: {req_p}")
 
         retained_dur = round((ef - sf) * fps_den / fps_num, 4)
         target_edit_dur = round(float(spec["end_sec"] - spec["start_sec"]), 4)
@@ -821,6 +932,7 @@ def plan_pilot_clone(
             },
         ]
 
+        attach_anchor = bool(spec.get("attach_character_anchor", False))
         take_entry: dict[str, Any] = {
             "test_id": tid,
             "label": spec["label"],
@@ -834,6 +946,9 @@ def plan_pilot_clone(
             "retime_cap": [RETIME_CAP_MIN, RETIME_CAP_MAX],
             "retime_within_cap": retime_check["within_cap"],
             "has_main_character": bool(spec["has_main_character"]),
+            "attach_character_anchor": attach_anchor,
+            "character_anchor_reason": spec.get("character_anchor_reason", ""),
+            "new_subject_partway": bool(spec.get("new_subject_partway", False)),
             "use_end_frame": bool(spec["use_end_frame"]),
             "trim_policy": "in_point_search_then_ss_t",
             "reference_frames": ref_frames,
@@ -843,14 +958,14 @@ def plan_pilot_clone(
                 "end_frame_edit_prompt": "" if not spec["use_end_frame"] else spec.get("end_frame_edit_prompt", ""),
                 "camera_motion": spec["camera_motion"],
                 "action_prompt": spec["action_prompt"],
-                "negative_constraints": "no cuts, no burned-in captions, no subtitles, no text overlays, no watermarks",
+                "negative_constraints": "no cuts, no brand text, no burned-in captions, no subtitles, no text overlays, no watermarks",
             },
             "nano_banana_payload": {
                 "provider": "vertex_ai",
                 "endpoint": "global",
                 "model": "gemini-nano-banana-3",
                 "output_resolution": "1K",
-                "attach_character_anchor": True,
+                "attach_character_anchor": attach_anchor,
                 "remove_burned_in_captions": True,
             },
             "veo_payload": {
@@ -870,6 +985,7 @@ def plan_pilot_clone(
                 "action_cue_tolerance_sec": ACTION_CUE_TOLERANCE_SEC,
                 "shift_trim_before_respend": True,
                 "max_diagnosed_retries": 1,
+                "block_assembly_on_qa_failure": True,
             },
             "cost_estimate_usd": {
                 "nano_banana_stills_count": still_count,
@@ -880,8 +996,11 @@ def plan_pilot_clone(
                 "take_total_est_usd": round(still_cost + veo_cost, 4),
             },
         }
-        if "matched_views_fallback" in spec:
-            take_entry["matched_views_fallback"] = spec["matched_views_fallback"]
+        if spec.get("new_subject_partway"):
+            take_entry["subject_entry_frame"] = spec.get("subject_entry_frame")
+            take_entry["subject_entry_note"] = spec.get("subject_entry_note", "")
+        if "t8_split_and_end_frame_options" in spec:
+            take_entry["t8_split_and_end_frame_options"] = spec["t8_split_and_end_frame_options"]
         takes.append(take_entry)
 
     total_est_usd = round(total_veo_cost + total_still_cost, 4)
@@ -1008,9 +1127,12 @@ def pilot_manifest_to_run_manifest(
                 "orig_end": refs["end_ref"]["path"],
                 "orig_strip": refs["5frame_strip"]["path"],
                 "orig_dense_strip": refs.get("dense_action_strip", {}).get("path", ""),
-                "matched_views_fallback": take.get("matched_views_fallback"),
+                "new_subject_partway": bool(take.get("new_subject_partway", False)),
+                "subject_entry_frame": take.get("subject_entry_frame"),
+                "t8_split_and_end_frame_options": take.get("t8_split_and_end_frame_options"),
                 "analysis": {
                     "has_main_character": bool(take.get("has_main_character", True)),
+                    "attach_character_anchor": bool(take.get("attach_character_anchor", False)),
                     "use_end_frame": bool(take.get("use_end_frame", False)),
                     "camera_motion": prompts.get("camera_motion", ""),
                     "action_prompt": prompts.get("action_prompt", ""),
@@ -1177,19 +1299,30 @@ def ingest_and_segment_video(
         orig_mid = s_dir / "orig_mid.png"
         orig_end = s_dir / "orig_end.png"
         orig_strip = s_dir / "orig_strip.png"
-
-        if not orig_start.exists():
-            _extract_frame_by_index(source_video, sf, orig_start)
-        if not orig_mid.exists():
-            _extract_frame_by_index(source_video, mid_frame, orig_mid)
-        if not orig_end.exists():
-            _extract_frame_by_index(source_video, last_included, orig_end)
-        if not orig_strip.exists():
-            strip_indices = [
-                min(last_included, sf + int(round((last_included - sf) * frac)))
-                for frac in (0.0, 0.25, 0.50, 0.75, 1.0)
-            ]
-            _extract_strip_by_frames(source_video, strip_indices, orig_strip, prefix=f"shot_{idx:03d}")
+        strip_indices = [
+            min(last_included, sf + int(round((last_included - sf) * frac)))
+            for frac in (0.0, 0.25, 0.50, 0.75, 1.0)
+        ]
+        expected_indices = [sf, mid_frame, last_included] + strip_indices
+        if (
+            not orig_start.exists()
+            or not orig_mid.exists()
+            or not orig_end.exists()
+            or not orig_strip.exists()
+        ):
+            frame_map = _extract_frames_single_pass(source_video, expected_indices, s_dir)
+            if not orig_start.exists():
+                frame_map[sf].save(orig_start)
+            if not orig_mid.exists():
+                frame_map[mid_frame].save(orig_mid)
+            if not orig_end.exists():
+                frame_map[last_included].save(orig_end)
+            if not orig_strip.exists():
+                _stitch_horizontal_strip([frame_map[i] for i in strip_indices], orig_strip)
+        _cleanup_temp_files(s_dir)
+        for req_p in (orig_start, orig_mid, orig_end, orig_strip):
+            if not req_p.exists() or req_p.stat().st_size == 0:
+                raise RuntimeError(f"Extracted shot PNG verification failed for shot {idx}: {req_p}")
 
         shots.append(
             {
@@ -1307,12 +1440,14 @@ def analyze_shots_with_gemini(
                 "Rules:\n"
                 "- Default use_end_frame=false (start-frame I2V). Set use_end_frame=true ONLY if continuous motion "
                 "with no cut/wipe/dissolve AND end frame is an authentic continuous end state.\n"
+                "- Set attach_character_anchor=true ONLY when attaching the character anchor solves a visible continuity issue.\n"
                 "- start_frame_edit_prompt must remove all burned-in captions/subtitles/text overlays and preserve "
                 "exact composition, camera angle, pose, and object placement.\n"
                 "- action_prompt MUST state 'one continuous shot, no cuts' and the explicit camera path.\n\n"
                 "Return JSON ONLY:\n"
                 "{\n"
                 '  "has_main_character": true,\n'
+                '  "attach_character_anchor": false,\n'
                 '  "use_end_frame": false,\n'
                 '  "camera_motion": "One continuous shot, no cuts: ...",\n'
                 '  "action_prompt": "One continuous shot, no cuts. ...",\n'
@@ -1379,8 +1514,8 @@ def generate_clone_keyframes(
     shots = manifest["shots"]
     anchor_cfg = manifest.get("character_anchor", {})
 
-    # 1. Original-derived Canonical Character Anchor
-    needs_anchor = any(bool(s.get("analysis", {}).get("has_main_character", True)) for s in shots)
+    # 1. Original-derived Canonical Character Anchor (generated ONLY if at least one shot attaches it for continuity)
+    needs_anchor = any(bool(s.get("analysis", {}).get("attach_character_anchor", False)) for s in shots)
     char_anchor_path = kf_dir / "character_anchor.png"
     if needs_anchor:
         orig_anchor_str = anchor_cfg.get("original_frame_path")
@@ -1416,7 +1551,7 @@ def generate_clone_keyframes(
     for shot in shots:
         sid = shot["id"]
         ana = shot["analysis"]
-        has_char = bool(ana.get("has_main_character", True))
+        attach_anchor = bool(ana.get("attach_character_anchor", False))
         use_end = bool(ana.get("use_end_frame", False))
         dur = float(shot["duration_sec"])
         if use_end:
@@ -1426,11 +1561,11 @@ def generate_clone_keyframes(
                 use_end = False
                 ana["use_end_frame"] = False
 
-        refs_start = [Path(shot["orig_start"])] + ([char_anchor_path] if has_char else [])
+        refs_start = [Path(shot["orig_start"])] + ([char_anchor_path] if attach_anchor else [])
         identity_clause = (
             f"Image 2 is the canonical character identity anchor ({world_bible.get('main_subject', '')}): "
             "preserve that exact person's face, beard, hair, clothing, and sneakers. "
-            if has_char else ""
+            if attach_anchor else ""
         )
         start_prompt = (
             f"Re-render Image 1 in {style_desc}. {identity_clause}"
@@ -1505,7 +1640,7 @@ def generate_clone_keyframes(
         shot["clone_start"] = str(clone_start)
 
         if use_end:
-            refs_end = [Path(shot["orig_end"])] + ([char_anchor_path] if has_char else [])
+            refs_end = [Path(shot["orig_end"])] + ([char_anchor_path] if attach_anchor else [])
             end_prompt = (
                 f"Re-render Image 1 in {style_desc}. {identity_clause}"
                 "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly. "
@@ -1737,6 +1872,18 @@ def generate_clone_videos(
 
     for shot in manifest["shots"]:
         sid = shot["id"]
+        # Block Veo generation if keyframe QA failed or is missing
+        kf_qa = shot.get("keyframe_qa")
+        kf_retry = shot.get("keyframe_qa_retry")
+        kf_ok = (isinstance(kf_qa, dict) and kf_qa.get("pass") is True) or (
+            isinstance(kf_retry, dict) and kf_retry.get("pass") is True
+        )
+        if not kf_ok:
+            raise ValueError(
+                f"Shot {sid}: Veo generation BLOCKED because keyframe_qa is missing or failed "
+                f"(status={shot.get('keyframe_qa_status')})."
+            )
+
         target_dur = float(shot["duration_sec"])
         retained_dur = float(shot.get("retained_source_dur_sec") or target_dur)
         veo_req_dur = float(shot.get("veo_duration_sec") or choose_veo_duration(target_dur, settings.vertex_veo_model))
@@ -1816,7 +1963,7 @@ def generate_clone_videos(
             diagnosis = str(qa.get("diagnosis") or "prompt_drift")
             est_retry_usd = round(veo_req_dur * settings.cost_veo_per_sec, 4)
             if diagnosis == "bad_still" and vertex_client is not None:
-                n_ref_imgs = 2 if (ana.get("has_main_character") and manifest.get("character_anchor_path")) else 1
+                n_ref_imgs = 2 if (ana.get("attach_character_anchor") and manifest.get("character_anchor_path")) else 1
                 est_retry_usd = round(
                     est_retry_usd + settings.cost_nano_banana_3_output + n_ref_imgs * settings.cost_nano_banana_image_input,
                     4,
@@ -1833,7 +1980,7 @@ def generate_clone_videos(
                     if not fixed_still.exists():
                         refs = [Path(shot["orig_start"])]
                         anchor_p = manifest.get("character_anchor_path")
-                        if ana.get("has_main_character") and anchor_p and Path(anchor_p).exists():
+                        if ana.get("attach_character_anchor") and anchor_p and Path(anchor_p).exists():
                             refs.append(Path(anchor_p))
                         _render_nano_banana_frame(
                             step_key=f"clone_shot_{sid:03d}_start_diagfix",
@@ -1892,6 +2039,12 @@ def generate_clone_videos(
         else:
             shot["qa_status"] = "PASSED"
             shot["needs_review"] = False
+
+        retime_check = compute_retime_check(float(in_point["window_dur_sec"]), target_dur)
+        shot["retime_check"] = retime_check
+        if not retime_check["within_cap"]:
+            shot["qa_status"] = "FLAGGED_RETIME_OUTSIDE_CAP"
+            shot["needs_review"] = True
 
         shot["raw_video_path"] = str(raw_mp4)
         shot["probed_video"] = probe_video(raw_mp4)
@@ -1971,6 +2124,24 @@ def assemble_cloned_video(
 
     for shot in manifest["shots"]:
         sid = shot["id"]
+        # Strict fail-closed QA gate: failed or missing QA MUST BLOCK assembly
+        kf_qa = shot.get("keyframe_qa")
+        kf_retry = shot.get("keyframe_qa_retry")
+        kf_ok = (isinstance(kf_qa, dict) and kf_qa.get("pass") is True) or (
+            isinstance(kf_retry, dict) and kf_retry.get("pass") is True
+        )
+        if not kf_ok:
+            raise ValueError(
+                f"Shot {sid}: assembly BLOCKED because keyframe_qa is missing or failed "
+                f"(status={shot.get('keyframe_qa_status')})."
+            )
+        vid_qa = shot.get("video_qa")
+        if not isinstance(vid_qa, dict) or vid_qa.get("pass") is not True or shot.get("needs_review"):
+            raise ValueError(
+                f"Shot {sid}: assembly BLOCKED because video_qa is missing, failed, or flagged for review "
+                f"(qa_status={shot.get('qa_status')})."
+            )
+
         target_dur = float(shot["duration_sec"])
         raw_mp4 = Path(shot["raw_video_path"])
         raw_dur = float(shot["probed_video"]["duration_sec"])
@@ -2068,13 +2239,15 @@ def build_side_by_side_comparison(
         "drawtext=text='AI CLONE':x=(w-text_w)/2:y=28:fontsize=40:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=10[right];"
         "[left][right]hstack=inputs=2[v]"
     )
+    orig_info = probe_video(orig_matched)
+    matched_dur = float(orig_info["duration_sec"])
     subprocess.run(
         [
             "ffmpeg", "-y", "-i", str(orig_matched), "-i", str(right_panel),
             "-filter_complex", vf_comp,
             "-map", "[v]", "-map", "1:a?",
             "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-            "-c:a", "aac", "-shortest",
+            "-c:a", "aac", "-t", f"{matched_dur:.3f}",
             str(comp_mp4),
         ],
         capture_output=True,
@@ -2090,7 +2263,7 @@ def build_side_by_side_comparison(
 def dry_run_clone_cost(manifest: dict[str, Any], settings: Settings) -> dict[str, Any]:
     """Print per-shot Vertex Nano Banana 3 + Veo 3.1 Fast cost estimate without spending on generation."""
     shots = manifest["shots"]
-    needs_anchor = any(bool(s.get("analysis", {}).get("has_main_character", True)) for s in shots)
+    needs_anchor = any(bool(s.get("analysis", {}).get("attach_character_anchor", False)) for s in shots)
     still_unit = settings.cost_nano_banana_3_output + settings.cost_nano_banana_image_input
     kf_est = still_unit if needs_anchor else 0.0
     vid_est = 0.0
@@ -2109,7 +2282,7 @@ def dry_run_clone_cost(manifest: dict[str, Any], settings: Settings) -> dict[str
             if not retime["within_cap"]:
                 use_end = False
         n_kf = 2 if use_end else 1
-        n_inputs = 2 if bool(s.get("analysis", {}).get("has_main_character", True)) else 1
+        n_inputs = 2 if bool(s.get("analysis", {}).get("attach_character_anchor", False)) else 1
         s_kf = round(n_kf * (settings.cost_nano_banana_3_output + n_inputs * settings.cost_nano_banana_image_input), 4)
         s_vid = round(veo_dur * settings.cost_veo_per_sec, 4)
         kf_est += s_kf

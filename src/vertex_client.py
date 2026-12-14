@@ -15,6 +15,7 @@ import json
 import mimetypes
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -337,9 +338,12 @@ def _probe_model_get(
 ) -> dict[str, Any]:
     """Zero-spend GET check for Vertex AI publisher model availability."""
     headers = {"Authorization": f"Bearer {token}"}
+    v1_base = vertex_base_url(location)
+    v1beta1_base = v1_base[:-3] + "/v1beta1" if v1_base.endswith("/v1") else v1_base
     urls = [
         vertex_model_url(project_id, location, model_id),
         vertex_publisher_model_url(location, model_id),
+        f"{v1beta1_base}/publishers/google/models/{model_id}",
     ]
     last_status = 0
     last_detail = ""
@@ -393,6 +397,8 @@ def check_vertex_access(
     result: dict[str, Any] = {
         "ok": False,
         "zero_spend": True,
+        "adc_ok": False,
+        "project_id_ok": False,
         "project_id": "",
         "auth_method": "",
         "endpoints": {},
@@ -407,6 +413,8 @@ def check_vertex_access(
         result["errors"].append(str(exc))
         return result
 
+    result["adc_ok"] = True
+    result["project_id_ok"] = bool(project_id)
     result["project_id"] = project_id
     result["auth_method"] = auth_method
     headers = {"Authorization": f"Bearer {token}"}
@@ -525,6 +533,18 @@ class VertexClient:
     def __init__(self, settings: Settings, ledger: CostLedger) -> None:
         self.settings = settings
         self.ledger = ledger
+
+    def check_access(self, *, check_models: bool = True, timeout_sec: int = 15) -> dict[str, Any]:
+        """Zero-spend check of ADC, project ID, and configured Vertex endpoints/models."""
+        return check_vertex_access(
+            self.settings,
+            check_models=check_models,
+            timeout_sec=timeout_sec,
+        )
+
+    def check_vertex_access(self, *, check_models: bool = True, timeout_sec: int = 15) -> dict[str, Any]:
+        """Alias for `check_access()` matching module-level `check_vertex_access()`."""
+        return self.check_access(check_models=check_models, timeout_sec=timeout_sec)
 
     def _auth_headers(self) -> tuple[dict[str, str], str]:
         token, project_id, _ = get_vertex_credentials(self.settings)
@@ -1086,4 +1106,6 @@ def _gcs_to_https(gcs_uri: str) -> str:
 
 
 if __name__ == "__main__":
-    print(json.dumps(check_vertex_access(), indent=2))
+    _report = check_vertex_access()
+    print(json.dumps(_report, indent=2))
+    sys.exit(0 if _report.get("ok") else 1)

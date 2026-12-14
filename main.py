@@ -267,7 +267,7 @@ def _execute_clone_pipeline(
         print(f"Detected {len(manifest['shots'])} take(s) -> {run_dir / 'clone_manifest.json'}")
         return
 
-    from src.vertex_client import VertexClient, google_exposure_usd
+    from src.vertex_client import VertexClient, check_vertex_access, google_exposure_usd
 
     settings = Settings()
     need_elevenlabs = bool(narration_script and keep_audio)
@@ -278,6 +278,16 @@ def _execute_clone_pipeline(
     ledger = CostLedger(run_dir, max_run_cost_usd=settings.max_run_cost_usd)
     vertex_client = VertexClient(settings, ledger)
     veo = VeoClient(settings, ledger, use_vertex=True)
+
+    # Zero-spend preflight before any paid Vertex call (ADC, project ID, endpoints & model checks)
+    if not (pilot and dry_run):
+        access = check_vertex_access(settings)
+        if not access.get("ok"):
+            print(json.dumps(access, indent=2), file=sys.stderr)
+            sys.exit(
+                "ABORTED: Vertex AI preflight access check failed before any paid call: "
+                + "; ".join(access.get("errors", []))
+            )
 
     resumed = vertex_client.resume_submitted()
     if resumed:
