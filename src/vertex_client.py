@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -85,7 +86,7 @@ def google_exposure_usd(ledger: CostLedger) -> float:
     pending = sum(
         e.estimated_usd
         for e in ledger.entries
-        if is_google_provider(e.provider) and e.status in {"RESERVED", "SUBMITTED", "UNKNOWN"}
+        if is_google_provider(e.provider) and e.status in {"RESERVED", "SUBMITTING", "SUBMITTED", "UNKNOWN"}
     )
     return committed + pending
 
@@ -96,12 +97,22 @@ def enforce_google_cap(
     *,
     step_key: str,
     estimated_usd: float,
+    payload_hash: str | None = None,
 ) -> None:
     """Enforce the full-run Google USD cap ($6.00 default), tracking ElevenLabs separately."""
     existing = ledger.find_by_step_key(step_key)
+    net_delta = estimated_usd
     if existing is not None:
-        return
-    projected = google_exposure_usd(ledger) + estimated_usd
+        if existing.status in {"UNKNOWN", "SUBMITTING", "SUBMITTED"}:
+            return
+        if existing.status == "COMPLETED" and (payload_hash is None or existing.payload_hash == payload_hash):
+            return
+        if existing.status == "RESERVED":
+            if payload_hash is None or existing.payload_hash == payload_hash:
+                return
+            if is_google_provider(existing.provider):
+                net_delta = estimated_usd - existing.estimated_usd
+    projected = google_exposure_usd(ledger) + net_delta
     if projected > settings.max_google_run_cost_usd + 1e-9:
         raise BudgetExceededError(
             f"Projected Google spend ${projected:.4f} exceeds MAX_GOOGLE_RUN_COST_USD="
@@ -192,7 +203,7 @@ def snap_veo_duration(duration_sec: float, model_id: str = VEO_3_1_FAST_MODEL) -
     return int(choose_veo_duration_bucket(duration_sec, model_id)["bucket_sec"])
 
 
-def validate_veo_payload(payload: dict[str, Any]) -> None:
+def validate_veo_payload(payload: dict[str, Any], *, model_id: str = VEO_3_1_FAST_MODEL) -> None:
     """Validate the actual Veo request payload before reservation or submission."""
     instances = payload.get("instances")
     if not isinstance(instances, list) or not instances:
@@ -217,16 +228,24 @@ def validate_veo_payload(payload: dict[str, Any]) -> None:
             f"Veo payload parameters.aspectRatio must be '{REQUIRED_VEO_ASPECT_RATIO}', got {aspect_ratio!r}."
         )
 
+    allowed_durations = valid_veo_durations(model_id)
     duration = params.get("durationSeconds")
-    if isinstance(duration, bool) or not isinstance(duration, int) or duration not in VALID_VEO_DURATIONS:
+    if isinstance(duration, bool) or not isinstance(duration, int) or duration not in allowed_durations:
         raise ValueError(
-            f"Veo payload parameters.durationSeconds must be one of {VALID_VEO_DURATIONS}, got {duration!r}."
+            f"Veo payload parameters.durationSeconds must be one of {allowed_durations}, got {duration!r}."
         )
 
     if params.get("generateAudio") is not False:
         raise ValueError(
             f"Veo payload parameters.generateAudio must be explicitly False, got {params.get('generateAudio')!r}."
         )
+
+
+def hash_file_ref(path: Path) -> str:
+    """Return a stable content fingerprint for an input file path."""
+    if path.exists() and path.is_file():
+        return f"{path}:{hashlib.sha256(path.read_bytes()).hexdigest()[:16]}"
+    return str(path)
 
 
 def _encode_image_b64(path: Path) -> tuple[str, str]:
@@ -293,6 +312,8 @@ def get_vertex_credentials(settings: Settings | None = None) -> tuple[str, str, 
             ["gcloud", "auth", "application-default", "print-access-token"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )
@@ -309,6 +330,8 @@ def get_vertex_credentials(settings: Settings | None = None) -> tuple[str, str, 
                 ["gcloud", "config", "get-value", "project"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
                 check=False,
             )
@@ -584,11 +607,27 @@ class VertexClient:
                 "location": location,
                 "model": model,
                 "prompt": prompt,
-                "images": [str(p) for p in refs],
+                "images": [hash_file_ref(p) for p in refs],
             }
         )
         est_usd = self.settings.cost_gemini_flash_estimate_per_call
-        enforce_google_cap(self.ledger, self.settings, step_key=step_key, estimated_usd=est_usd)
+        existing = self.ledger.find_by_step_key(step_key)
+        if existing is not None and existing.status == "COMPLETED" and existing.payload_hash == p_hash:
+            if "parsed" in existing.output_meta:
+                return existing.output_meta["parsed"]
+            raise ReconciliationRequiredError(
+                f"Step '{step_key}' already COMPLETED (entry={existing.entry_id}) with matching payload_hash={p_hash}, "
+                "but cached parsed output is missing. Reconcile before re-submitting a duplicate paid request."
+            )
+
+        headers, project_id = self._auth_headers()
+        enforce_google_cap(
+            self.ledger,
+            self.settings,
+            step_key=step_key,
+            estimated_usd=est_usd,
+            payload_hash=p_hash,
+        )
         entry = self.ledger.reserve(
             step_key=step_key,
             stage=stage,
@@ -598,10 +637,18 @@ class VertexClient:
             estimated_usd=est_usd,
         )
         if entry.status == "COMPLETED":
-            return entry.output_meta.get("parsed", {})
+            if "parsed" in entry.output_meta:
+                return entry.output_meta["parsed"]
+            raise ReconciliationRequiredError(
+                f"Step '{step_key}' already COMPLETED (entry={entry.entry_id}) with matching payload_hash={p_hash}, "
+                "but cached parsed output is missing. Reconcile before re-submitting a duplicate paid request."
+            )
 
-        headers, project_id = self._auth_headers()
         url = vertex_model_url(project_id, location, model, action="generateContent")
+        self.ledger.mark_submitting(
+            entry,
+            f"Submitting paid Vertex vision request ({step_key}) — reconcile if interrupted before response",
+        )
         try:
             resp = None
             for attempt in range(3):
@@ -662,6 +709,15 @@ class VertexClient:
             self.ledger.release(entry, f"Vertex vision returned invalid JSON: {cleaned[:240]}")
             raise RuntimeError(f"Vertex vision returned invalid JSON for {step_key}: {exc}") from exc
 
+        if not isinstance(parsed, dict):
+            self.ledger.release(
+                entry,
+                f"Vertex vision returned non-object JSON ({type(parsed).__name__}): {cleaned[:240]}",
+            )
+            raise RuntimeError(
+                f"Vertex vision returned non-object JSON ({type(parsed).__name__}) for {step_key}; expected JSON object."
+            )
+
         self.ledger.commit(
             entry,
             actual_usd=actual_usd,
@@ -708,7 +764,7 @@ class VertexClient:
                 "model": model,
                 "prompt": prompt,
                 "aspect_ratio": aspect_ratio,
-                "images": [str(p) for p in refs],
+                "images": [hash_file_ref(p) for p in refs],
             }
         )
         est_usd = round(
@@ -717,7 +773,24 @@ class VertexClient:
             4,
         )
 
-        enforce_google_cap(self.ledger, self.settings, step_key=step_key, estimated_usd=est_usd)
+        existing = self.ledger.find_by_step_key(step_key)
+        if existing is not None and existing.status == "COMPLETED" and existing.payload_hash == p_hash:
+            if out_path.exists():
+                return out_path
+            raise ReconciliationRequiredError(
+                f"Step '{step_key}' already COMPLETED (entry={existing.entry_id}) with matching payload_hash={p_hash}, "
+                f"but expected output file is missing on disk: {out_path}. "
+                "Restore/reconcile the paid artifact instead of re-submitting a duplicate paid request."
+            )
+
+        headers, project_id = self._auth_headers()
+        enforce_google_cap(
+            self.ledger,
+            self.settings,
+            step_key=step_key,
+            estimated_usd=est_usd,
+            payload_hash=p_hash,
+        )
         entry = self.ledger.reserve(
             step_key=step_key,
             stage=stage,
@@ -726,10 +799,15 @@ class VertexClient:
             payload_hash=p_hash,
             estimated_usd=est_usd,
         )
-        if entry.status == "COMPLETED" and out_path.exists():
-            return out_path
+        if entry.status == "COMPLETED":
+            if out_path.exists():
+                return out_path
+            raise ReconciliationRequiredError(
+                f"Step '{step_key}' already COMPLETED (entry={entry.entry_id}) with matching payload_hash={p_hash}, "
+                f"but expected output file is missing on disk: {out_path}. "
+                "Restore/reconcile the paid artifact instead of re-submitting a duplicate paid request."
+            )
 
-        headers, project_id = self._auth_headers()
         url = vertex_model_url(
             project_id,
             self.settings.vertex_global_location,
@@ -737,6 +815,10 @@ class VertexClient:
             action="generateContent",
         )
 
+        self.ledger.mark_submitting(
+            entry,
+            f"Submitting paid Vertex Nano Banana request ({step_key}) — reconcile if interrupted before response",
+        )
         try:
             resp = None
             for attempt in range(3):
@@ -826,7 +908,7 @@ class VertexClient:
             },
         }
         # Validate actual payload before reserving or calling Google
-        validate_veo_payload(payload)
+        validate_veo_payload(payload, model_id=model)
 
         p_hash = hash_payload(
             {
@@ -834,14 +916,32 @@ class VertexClient:
                 "location": self.settings.vertex_veo_location,
                 "model": model,
                 "prompt": prompt,
-                "start": str(start_image_path),
-                "end": str(end_image_path) if end_image_path else None,
+                "start": hash_file_ref(start_image_path),
+                "end": hash_file_ref(end_image_path) if end_image_path else None,
                 "parameters": payload["parameters"],
             }
         )
         est_usd = round(veo_dur * self.settings.cost_veo_per_sec, 4)
 
-        enforce_google_cap(self.ledger, self.settings, step_key=step_key, estimated_usd=est_usd)
+        existing = self.ledger.find_by_step_key(step_key)
+        if existing is not None and existing.status == "COMPLETED" and existing.payload_hash == p_hash:
+            if out_path.exists():
+                return out_path
+            raise ReconciliationRequiredError(
+                f"Step '{step_key}' already COMPLETED (entry={existing.entry_id}, "
+                f"job_id={existing.provider_job_id or '-'}) with matching payload_hash={p_hash}, "
+                f"but expected output file is missing on disk: {out_path}. "
+                "Restore/reconcile the paid artifact instead of re-submitting a duplicate paid request."
+            )
+
+        headers, project_id = self._auth_headers()
+        enforce_google_cap(
+            self.ledger,
+            self.settings,
+            step_key=step_key,
+            estimated_usd=est_usd,
+            payload_hash=p_hash,
+        )
         entry = self.ledger.reserve(
             step_key=step_key,
             stage=stage,
@@ -850,15 +950,25 @@ class VertexClient:
             payload_hash=p_hash,
             estimated_usd=est_usd,
         )
-        if entry.status == "COMPLETED" and out_path.exists():
-            return out_path
+        if entry.status == "COMPLETED":
+            if out_path.exists():
+                return out_path
+            raise ReconciliationRequiredError(
+                f"Step '{step_key}' already COMPLETED (entry={entry.entry_id}, "
+                f"job_id={entry.provider_job_id or '-'}) with matching payload_hash={p_hash}, "
+                f"but expected output file is missing on disk: {out_path}. "
+                "Restore/reconcile the paid artifact instead of re-submitting a duplicate paid request."
+            )
 
-        headers, project_id = self._auth_headers()
         location = self.settings.vertex_veo_location
         fetch_op_url = vertex_model_url(project_id, location, model, action="fetchPredictOperation")
 
         if entry.status != "SUBMITTED" or not entry.provider_job_id:
             submit_url = vertex_model_url(project_id, location, model, action="predictLongRunning")
+            self.ledger.mark_submitting(
+                entry,
+                f"Submitting paid Vertex Veo request ({step_key}) — reconcile if interrupted before operation ID is persisted",
+            )
             try:
                 resp = requests.post(
                     submit_url,
@@ -1013,6 +1123,20 @@ class VertexClient:
             if entry_id and entry.entry_id != entry_id:
                 continue
             if action == "attach-job-id" and job_id:
+                if entry.provider != "vertex_veo":
+                    report.append(
+                        {
+                            "entry_id": entry.entry_id,
+                            "step_key": entry.step_key,
+                            "provider": entry.provider,
+                            "resolved_as": "SKIPPED_NON_LRO",
+                            "error": (
+                                f"Provider '{entry.provider}' is synchronous and does not support attach-job-id; "
+                                "use action='confirm-not-charged' if confirmed unbilled."
+                            ),
+                        }
+                    )
+                    continue
                 _, project_id = self._auth_headers()
                 fetch_url = vertex_model_url(
                     project_id,

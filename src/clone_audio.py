@@ -63,7 +63,14 @@ def probe_media_info(media_path: Path) -> dict[str, Any]:
         "json",
         str(media_path),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
     data = json.loads(res.stdout)
     streams = data.get("streams", [])
     has_video = any(s.get("codec_type") == "video" for s in streams)

@@ -4,3 +4,6 @@ Pillow>=10.4.0
 numpy>=1.26
 gradio_client>=1.12
 google-auth>=2.29.0
+opencv-python-headless>=4.9.0
+scikit-image>=0.22.0
+pytest>=8.0.0

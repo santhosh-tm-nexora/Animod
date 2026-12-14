@@ -27,8 +27,8 @@ STYLE_WRAPPERS = {
     ),
     "clone_photoreal": (
         "photorealistic live-action cinema render, realistic human skin and hair, natural fabric textures, "
-        "volumetric atmosphere, realistic lighting and shadows, 35mm lens; "
-        "NO cartoon shading, NO low-poly geometry, NO text, NO watermarks"
+        "volumetric atmosphere, realistic lighting and shadows; restyle only — preserve exact perspective, "
+        "focal length, camera angle, and subject scale; NO cartoon shading, NO low-poly geometry, NO text, NO watermarks"
     ),
 }
 

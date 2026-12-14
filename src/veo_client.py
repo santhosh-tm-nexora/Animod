@@ -20,6 +20,7 @@ from src.vertex_client import (
     VertexClient,
     choose_veo_duration_bucket,
     enforce_google_cap,
+    hash_file_ref,
     snap_veo_duration,
     validate_retime_ratio,
     validate_veo_payload,
@@ -56,6 +57,7 @@ def build_veo_payload(
     duration_sec: int = 4,
     resolution: str = REQUIRED_VEO_RESOLUTION,
     generate_audio: bool = False,
+    model_id: str = "veo-3.1-fast-generate-001",
 ) -> dict[str, Any]:
     """Build and validate a Veo request payload (720p, 9:16, 4/6/8s, generateAudio=false)."""
     instance: dict[str, Any] = {
@@ -75,7 +77,7 @@ def build_veo_payload(
             "sampleCount": 1,
         },
     }
-    validate_veo_payload(payload)
+    validate_veo_payload(payload, model_id=model_id)
     return payload
 
 
@@ -138,6 +140,7 @@ class VeoClient:
             duration_sec=veo_dur,
             resolution=REQUIRED_VEO_RESOLUTION,
             generate_audio=False,
+            model_id=model,
         )
 
         p_hash = hash_payload(
@@ -145,13 +148,28 @@ class VeoClient:
                 "provider": "gemini_veo",
                 "model": model,
                 "prompt": prompt,
-                "start": str(start_image_path),
-                "end": str(end_image_path) if end_image_path else None,
+                "start": hash_file_ref(start_image_path),
+                "end": hash_file_ref(end_image_path) if end_image_path else None,
                 "parameters": payload["parameters"],
             }
         )
         est_usd = round(veo_dur * self.settings.cost_veo_per_sec, 4)
-        enforce_google_cap(self.ledger, self.settings, step_key=step_key, estimated_usd=est_usd)
+        existing = self.ledger.find_by_step_key(step_key)
+        if existing is not None and existing.status == "COMPLETED" and existing.payload_hash == p_hash:
+            if out_path.exists():
+                return out_path
+            raise ReconciliationRequiredError(
+                f"Step '{step_key}' already COMPLETED (entry={existing.entry_id}) with matching payload_hash={p_hash}, "
+                f"but expected output file is missing on disk: {out_path}."
+            )
+
+        enforce_google_cap(
+            self.ledger,
+            self.settings,
+            step_key=step_key,
+            estimated_usd=est_usd,
+            payload_hash=p_hash,
+        )
         entry = self.ledger.reserve(
             step_key=step_key,
             stage=stage,
@@ -160,8 +178,13 @@ class VeoClient:
             payload_hash=p_hash,
             estimated_usd=est_usd,
         )
-        if entry.status == "COMPLETED" and out_path.exists():
-            return out_path
+        if entry.status == "COMPLETED":
+            if out_path.exists():
+                return out_path
+            raise ReconciliationRequiredError(
+                f"Step '{step_key}' already COMPLETED (entry={entry.entry_id}) with matching payload_hash={p_hash}, "
+                f"but expected output file is missing on disk: {out_path}."
+            )
 
         headers = {
             "Content-Type": "application/json",
@@ -170,6 +193,10 @@ class VeoClient:
 
         if entry.status != "SUBMITTED" or not entry.provider_job_id:
             submit_url = f"{GEMINI_V1BETA_BASE}/models/{model}:predictLongRunning"
+            self.ledger.mark_submitting(
+                entry,
+                f"Submitting paid Veo request ({step_key}) — reconcile if interrupted before operation ID is persisted",
+            )
             try:
                 resp = requests.post(
                     submit_url,

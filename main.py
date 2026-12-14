@@ -11,6 +11,7 @@ from pathlib import Path
 
 from src.audio import generate_audio_and_finalize_beats
 from src.cloner import (
+    _validate_source_video_path,
     analyze_shots_with_gemini,
     assemble_cloned_video,
     build_side_by_side_comparison,
@@ -218,6 +219,10 @@ def _execute_clone_pipeline(
         if pilot_manifest_path.exists():
             print(f"[Clone Pilot] Loading existing reviewed manifest -> {pilot_manifest_path}")
             pilot_manifest = json.loads(pilot_manifest_path.read_text(encoding="utf-8"))
+            recorded_src = pilot_manifest.get("source_video", {}).get("path", "")
+            if not recorded_src:
+                sys.exit(f"ERROR: Existing pilot manifest missing source_video.path: {pilot_manifest_path}")
+            _validate_source_video_path(Path(recorded_src))
         else:
             print(f"[Clone Pilot] Probing & extracting reference PNGs from {source_video} -> {run_dir}")
             pilot_manifest = plan_pilot_clone(
@@ -267,9 +272,22 @@ def _execute_clone_pipeline(
         print(f"Detected {len(manifest['shots'])} take(s) -> {run_dir / 'clone_manifest.json'}")
         return
 
+    settings = Settings()
+    if dry_run:
+        if pilot and pilot_manifest is not None:
+            manifest = pilot_manifest_to_run_manifest(
+                pilot_manifest, run_dir=run_dir, style_key=style_key
+            )
+        else:
+            print(f"[Clone --dry-run] Detecting real transitions & takes in {source_video} (zero paid calls) -> {run_dir}")
+            manifest = ingest_and_segment_video(
+                source_video=source_video, run_dir=run_dir, scene_threshold=scene_threshold
+            )
+        dry_run_clone_cost(manifest, settings)
+        return
+
     from src.vertex_client import VertexClient, check_vertex_access, google_exposure_usd
 
-    settings = Settings()
     need_elevenlabs = bool(narration_script and keep_audio)
     missing = settings.validate_keys(clone_mode=True, require_elevenlabs=need_elevenlabs)
     if missing:
@@ -280,14 +298,13 @@ def _execute_clone_pipeline(
     veo = VeoClient(settings, ledger, use_vertex=True)
 
     # Zero-spend preflight before any paid Vertex call (ADC, project ID, endpoints & model checks)
-    if not (pilot and dry_run):
-        access = check_vertex_access(settings)
-        if not access.get("ok"):
-            print(json.dumps(access, indent=2), file=sys.stderr)
-            sys.exit(
-                "ABORTED: Vertex AI preflight access check failed before any paid call: "
-                + "; ".join(access.get("errors", []))
-            )
+    access = check_vertex_access(settings)
+    if not access.get("ok"):
+        print(json.dumps(access, indent=2), file=sys.stderr)
+        sys.exit(
+            "ABORTED: Vertex AI preflight access check failed before any paid call: "
+            + "; ".join(access.get("errors", []))
+        )
 
     resumed = vertex_client.resume_submitted()
     if resumed:
@@ -312,8 +329,6 @@ def _execute_clone_pipeline(
         )
 
     est = dry_run_clone_cost(manifest, settings)
-    if dry_run:
-        return
     if google_exposure_usd(ledger) + est["total_est_usd"] > settings.max_google_run_cost_usd:
         sys.exit(
             f"ABORTED: Estimated Google clone cost (${est['total_est_usd']:.2f}) exceeds "

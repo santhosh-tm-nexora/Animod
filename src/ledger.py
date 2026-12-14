@@ -40,7 +40,7 @@ class LedgerEntry:
     actual_usd: float = 0.0
     billed_seconds: float = 0.0
     billed_units: str = ""
-    status: str = "RESERVED"  # RESERVED | SUBMITTED | UNKNOWN | COMPLETED | FAILED_RELEASED
+    status: str = "RESERVED"  # RESERVED | SUBMITTING | SUBMITTED | UNKNOWN | COMPLETED | FAILED_RELEASED
     provider_job_id: str = ""
     status_url: str = ""
     response_url: str = ""
@@ -86,7 +86,7 @@ class CostLedger:
         return sum(
             e.estimated_usd
             for e in self.entries
-            if e.status in {"RESERVED", "SUBMITTED", "UNKNOWN"}
+            if e.status in {"RESERVED", "SUBMITTING", "SUBMITTED", "UNKNOWN"}
         )
 
     def total_exposure_usd(self) -> float:
@@ -99,7 +99,7 @@ class CostLedger:
         return None
 
     def get_unknown_entries(self) -> list[LedgerEntry]:
-        return [e for e in self.entries if e.status == "UNKNOWN"]
+        return [e for e in self.entries if e.status in {"UNKNOWN", "SUBMITTING"}]
 
     def get_pending_submitted(self) -> list[LedgerEntry]:
         return [e for e in self.entries if e.status == "SUBMITTED" and e.provider_job_id]
@@ -116,12 +116,20 @@ class CostLedger:
     ) -> LedgerEntry:
         existing = self.find_by_step_key(step_key)
         if existing is not None:
-            if existing.status == "UNKNOWN":
+            if existing.status in {"UNKNOWN", "SUBMITTING"}:
                 raise ReconciliationRequiredError(
-                    f"Step '{step_key}' is in UNKNOWN state (entry={existing.entry_id}). "
+                    f"Step '{step_key}' is in {existing.status} state (entry={existing.entry_id}). "
                     "Run `python main.py reconcile` before retrying to prevent duplicate billing."
                 )
-            return existing
+            if existing.status == "COMPLETED" and existing.payload_hash != payload_hash:
+                # Prompt/parameters changed (e.g., edited manifest): keep prior spend committed
+                # and fall through to reserve a fresh attempt for the new payload_hash.
+                existing = None
+            elif existing.status == "RESERVED" and existing.payload_hash != payload_hash:
+                self.release(existing, "Superseded by updated payload before submission.")
+                existing = None
+            else:
+                return existing
 
         projected = self.total_exposure_usd() + estimated_usd
         if projected > self.max_run_cost_usd + 1e-9:
@@ -142,6 +150,16 @@ class CostLedger:
         self.entries.append(entry)
         self._save()
         return entry
+
+    def mark_submitting(
+        self,
+        entry: LedgerEntry,
+        note: str = "Submitting paid request — reconcile if interrupted before response",
+    ) -> None:
+        entry.status = "SUBMITTING"
+        entry.error = note
+        entry.updated_at = _now_iso()
+        self._save()
 
     def mark_submitted(
         self,
