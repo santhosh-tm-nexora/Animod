@@ -61,16 +61,19 @@ flowchart TD
 ## 3. Core Pipeline Guarantees
 
 ### A. Two-Record Clone Planning & `plan-only`
+
 - **`source_edit`**: Records exact rational timebase (`30000/1001`), zero-based half-open `[start_frame, end_frame)` segments, and real transitions (`hard_cut`, `dissolve` with overlap range, `wipe`, `continuous_move`) validated for gaps and overlaps.
 - **`generation_plan`**: Tracks Veo `4/6/8s` takes, retained frame ranges, `0.90–1.10x` playback-speed cap (`retained_source_dur / target_edit_dur`, failing rather than silently clamping), and QA criteria.
 - **Zero-Spend `plan-only`**: Probes the source, extracts reference PNGs in one FFmpeg pass, cleans temporary `_strip_*`/`_tmp_*` files, and writes `pilot_manifest.json` with zero paid API calls.
 
 ### B. Pre-Spend Validation, Ledger & Reconciliation (`src/vertex_client.py`, `src/ledger.py`)
+
 - **Zero-Spend ADC Check (`check_vertex_access`)**: `python -m src.vertex_client` verifies local ADC tokens, `VERTEX_PROJECT_ID`, `global` / `us-central1` endpoints, and model availability via `GET` requests only, marking unverified models rather than assuming they exist.
 - **Payload Enforcement**: `validate_veo_payload()` enforces `resolution="720p"`, `aspectRatio="9:16"`, `durationSeconds` in `(4, 6, 8)`, and `generateAudio=False` before reservation or submission.
 - **Idempotent Ledger**: Reserves estimated cost before calling Google, persists operation IDs immediately via `mark_submitted`, resumes polling on interrupted runs, marks timeouts/5xx as `UNKNOWN` for `python main.py reconcile`, and enforces `MAX_GOOGLE_RUN_COST_USD=6.00` (with ElevenLabs tracked separately).
 
 ### C. QA, Trim & Audio Assembly (`src/cloner.py`, `src/clone_audio.py`, `src/renderer.py`)
+
 - **Fail-Closed QA**: Missing `'pass'` keys or failed/missing `keyframe_qa` / `video_qa` block assembly.
 - **Trim-First & In-Point Search**: `find_best_in_point()` selects `-ss`/`-t` within the Veo clip to cover the action window before any retry.
 - **Audio & Captions**: Pilot mode outputs silent video (`cloned_output_silent.mp4`, no source audio, no `-shortest`). Full narrated assembly uses `src/clone_audio.py` with ElevenLabs narration, `.ass` word-level captions, and cut-timing verification.
