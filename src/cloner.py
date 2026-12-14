@@ -36,15 +36,45 @@ ACTION_CUE_TOLERANCE_SEC = 0.3
 _RESTYLE_LOCK_CLAUSE = (
     "Restyle only — do NOT crop, zoom, pan, reframe, or alter camera perspective, focal length, or subject scale."
 )
+DEFAULT_CLONE_STYLE_KEY = "zackd_clone"
+STYLE_TEST_KEYS = ("zackd_clone", "semi_realistic_cgi", "clone_photoreal")
+_DEFAULT_ZACKD_STYLE_DESC = (
+    "polished high-end 3D CGI render in the same visual family as the source frame: stylized rendered characters "
+    "with smooth skin and fabric shading, clean game-engine-quality materials, dramatic overcast storm lighting, "
+    "volumetric dust and cloud detail in the funnel; keep the source's character design, colors and layout; "
+    "NO film grain, NO text, NO watermarks"
+)
+_VEO_3D_STYLE_SENTENCE = "Keep the same polished 3D CGI look as the start frame; do not turn photoreal."
+
+
+def _resolve_style_desc(style_key: str) -> str:
+    """Resolve style wrapper, always defaulting/falling back to zackd_clone (never clone_photoreal)."""
+    if style_key in STYLE_WRAPPERS:
+        return STYLE_WRAPPERS[style_key]
+    return STYLE_WRAPPERS.get(DEFAULT_CLONE_STYLE_KEY, _DEFAULT_ZACKD_STYLE_DESC)
+
+
+def _qa_passed(qa: Any) -> bool:
+    """Fail-closed QA check: requires pass is True and style_pass is not False."""
+    return isinstance(qa, dict) and (qa.get("pass") is True) and (qa.get("style_pass") is not False)
+
+
+def _style_qa_clause(style_key: str) -> str:
+    if style_key == "clone_photoreal":
+        return "the frame matches the target visual style cleanly without artifacts"
+    return "does the frame keep the source's 3D CGI look and avoid live-action photography?"
+
 
 PILOT_WORLD_BIBLE: dict[str, Any] = {
     "main_subject": (
-        "Man with a beard wearing a white and blue striped polo shirt, blue jeans, and red-and-white sneakers"
+        "Man with a beard wearing a short-sleeve polo-style shirt with a small V-notch collar and horizontal "
+        "tone-on-tone blue stripes (two shades of blue, no white stripes), blue jeans, and red-and-white sneakers"
     ),
-    "recurring_props": "One small glass contour bottle with a plain red label (no brand text); red-covered dining table",
+    "recurring_props": "One small glass contour bottle with a plain red label and red cap (no brand text); red-covered dining table and wooden chairs",
     "environment": (
-        "Green suburban lawn and suburban houses under a tornado funnel sky; wide street with funnel behind one bare tree, "
-        "white house siding and wall edge transitioning into a blue dining room with a red-covered table"
+        "Green suburban lawn, orange wooden house, and white-and-black suburban houses under a dark tornado funnel sky "
+        "with heavy swirling flying debris; wide asphalt street with crosswalk and funnel behind one bare tree; "
+        "white house siding and wall edge opening into an open-topped blue dining room with a red-covered table and chairs"
     ),
     "anchor_source_test_id": "T3",
     "anchor_role": "original_derived_character_anchor",
@@ -69,32 +99,33 @@ PILOT_SHOT_SPECS: list[dict[str, Any]] = [
             "camera_height": "elevated near-overhead (~3-4m above lawn)",
             "camera_angle": "steep downward (~70 deg) tilting smoothly upward to ~10 deg above horizon",
             "lens_feel": "wide-normal perspective (~28-35mm feel)",
-            "framing": "starts tight-medium near-overhead on lying man on lawn, opens to wide suburban street and sky",
-            "subject_screen_position": "man lies center-to-lower-center at 0.0s, slides down and exits bottom frame by ~1.2s",
-            "body_pose": "lying supine/sideways on grass, arms slightly bent",
+            "framing": "starts tight-medium near-overhead on lying man on lawn, opens to wide suburban houses and tornado funnel with heavy flying debris",
+            "subject_screen_position": "man lies face up with arms spread wide center-to-lower-center at 0.0s, slides down and exits bottom frame by ~1.2s",
+            "body_pose": "man lying face up on the green lawn with arms spread wide",
             "facial_expression": "startled/tense, glancing upward",
             "motion_timeline": [
-                "0.00-0.45s: near-overhead hold on lying bearded man on green suburban lawn",
+                "0.00-0.45s: near-overhead hold on bearded man lying face up with arms spread wide on green suburban lawn",
                 "0.45-1.35s: camera rises and tilts up smoothly; man slides down and exits bottom edge of frame",
-                "1.35-1.95s: suburban houses and dark rotating tornado funnel fill the view",
+                "1.35-1.95s: suburban houses and massive dark rotating tornado funnel with heavy swirling flying debris fill the view",
             ],
         },
         "camera_motion": (
             "One continuous shot, no cuts: starts near overhead at steep downward angle (~70 deg) framing the lying man, "
-            "immediately rises and tilts upward smoothly so he exits the bottom edge and houses + tornado funnel fill the frame."
+            "immediately rises and tilts upward smoothly so he exits the bottom edge and houses + dark tornado funnel with heavy flying debris fill the frame."
         ),
         "action_prompt": (
-            "One continuous shot, no cuts. Starts near overhead looking steeply down at the bearded man lying on the "
-            "green lawn (white and blue striped polo shirt, blue jeans, red-and-white sneakers, startled upward glance, "
-            "center-lower frame); immediately over 0.0-1.4s the camera rises and tilts upward smoothly so he slides down "
-            "and leaves the bottom of frame, and suburban houses plus a dark rotating tornado funnel fill the view."
+            "One continuous shot, no cuts. Starts near overhead looking steeply down at the bearded man lying face up "
+            "with arms spread wide on the green lawn (short-sleeve polo-style shirt with a small V-notch collar and horizontal "
+            "tone-on-tone blue stripes [two shades of blue, no white stripes], blue jeans, red-and-white sneakers, startled "
+            "upward glance, center-lower frame); immediately over 0.0-1.4s the camera rises and tilts upward smoothly so he "
+            "slides down and leaves the bottom of frame, and suburban houses plus a dark rotating tornado funnel with heavy "
+            "swirling flying debris fill the view."
         ),
         "start_frame_edit_prompt": (
-            "Re-render Image 1 in photorealistic live-action cinema style. "
-            f"{_RESTYLE_LOCK_CLAUSE} "
             "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, reconstructing the underlying "
-            "green lawn and scene. Preserve exact near-overhead camera angle, lying man's pose/clothing, and spatial composition. "
-            "No brand text."
+            "green lawn and scene. Preserve exact near-overhead camera angle, the bearded man lying face up with arms "
+            "spread wide in his short-sleeve polo-style shirt with a small V-notch collar and horizontal tone-on-tone "
+            "blue stripes (two shades of blue, no white stripes), and spatial composition. No brand text."
         ),
     },
     {
@@ -106,45 +137,50 @@ PILOT_SHOT_SPECS: list[dict[str, Any]] = [
         "has_main_character": True,
         "attach_character_anchor": True,
         "character_anchor_reason": (
-            "Man stands partially behind the upright bottle in the background; attaching the original-derived "
-            "character anchor solves face/striped-polo continuity with T3."
+            "Man is to the right of the upright bottle mid-stride with arms out in front of an orange wooden house; "
+            "attaching the original-derived character anchor solves face/tone-on-tone blue striped polo continuity with T3."
         ),
         "new_subject_partway": False,
         "use_end_frame": False,
         "cinematography": {
-            "camera_height": "low ground-level (~0.3-0.5m) looking across suburban lawn",
-            "camera_angle": "level eye-line with upright bottle (~0 to +5 deg)",
+            "camera_height": "low ground-level (~0.3-0.5m) rising to follow the bottle across the lawn onto the street",
+            "camera_angle": "low grass-level look rising across the lawn toward suburban houses and street (~0 to +10 deg)",
             "lens_feel": "medium-normal perspective (~40-50mm feel)",
-            "framing": "medium close-up on small glass contour bottle in foreground center with man behind it",
+            "framing": "low-angle medium close-up on small glass contour bottle in foreground center with man to the right in front of an orange wooden house and funnel + heavy debris at upper left",
             "subject_screen_position": (
-                "small glass contour bottle with plain red label upright near center foreground; "
-                "bearded man stands behind/slightly left of bottle in mid-background"
+                "small glass contour bottle with plain red label and red cap upright near center foreground; "
+                "bearded man to the right of the bottle mid-stride with arms out in front of an orange wooden house; "
+                "dark brown tornado funnel and heavy swirling flying debris at upper left"
             ),
-            "body_pose": "man standing upright facing forward behind the bottle",
-            "facial_expression": "alert/watchful expression focused on the bottle",
+            "body_pose": "man to the right of the bottle mid-stride with arms out",
+            "facial_expression": "alarmed/urgent expression amid swirling storm wind",
             "motion_timeline": [
-                "0.00-0.40s: one small glass contour bottle with plain red label (no brand text) stands upright near center, man behind it",
-                "0.40-1.20s: bottle tips sideways to the right and lifts upward off the lawn",
-                "1.20-2.11s: bottle rotates and flies upward-right across frame while man remains behind in background",
+                "0.00-0.40s: one small glass contour bottle with plain red label and red cap (no brand text) stands upright near center on green lawn; man to the right mid-stride with arms out before an orange wooden house; funnel and heavy flying debris at upper left",
+                "0.40-1.15s: starting low, camera rises and follows as the bottle tips top-right (neck/cap pointing upper-right) and tumbles clockwise off the lawn through heavy flying debris",
+                "1.15-2.11s: camera tracks over the lawn onto the asphalt street by ~f530 as the bottle rotates clockwise through inverted cap-down to cap pointing bottom-left",
             ],
         },
         "camera_motion": (
-            "One continuous shot, no cuts: steady low eye-level medium close-up tracking slightly upward-right as the "
-            "small glass contour bottle tips rightward and lifts off from center frame."
+            "One continuous shot, no cuts: starting low at grass level, camera rises and follows the small glass contour "
+            "bottle as it tips top-right, tumbles clockwise through heavy flying debris across the lawn, and reaches the asphalt street by ~f530."
         ),
         "action_prompt": (
-            "One continuous shot, no cuts. Low eye-level medium close-up: one small glass contour bottle with a plain "
-            "red label (no brand text) stands upright near center foreground with the bearded man in a white and blue "
-            "striped polo shirt standing upright behind it with an alert expression; immediately from 0.4s the bottle "
-            "tips sideways to the right, lifts off the ground, and rotates upward-right across the frame over the lawn. No brand text."
+            "One continuous shot, no cuts. Low grass-level start: one small glass contour bottle with a plain red label "
+            "and red cap (no brand text) stands upright near center foreground; to the right of the bottle, the bearded man "
+            "in a short-sleeve polo-style shirt with a small V-notch collar and horizontal tone-on-tone blue stripes "
+            "(two shades of blue, no white stripes), blue jeans, and red-and-white sneakers is mid-stride with arms out in "
+            "front of an orange wooden house, with a dark tornado funnel and heavy flying debris at upper left. From ~0.4s "
+            "the bottle tips top-right, lifts off the lawn, and tumbles clockwise (passing inverted cap-down to neck/cap "
+            "pointing bottom-left) as the rising camera follows it over the lawn through heavy debris and reaches the asphalt "
+            "street by ~f530. No brand text."
         ),
         "start_frame_edit_prompt": (
-            "Re-render Image 1 in photorealistic live-action cinema style. "
-            f"{_RESTYLE_LOCK_CLAUSE} "
-            "Image 2 is the canonical character identity anchor: preserve the bearded man in the white and blue striped "
-            "polo shirt behind the bottle. Preserve the one small glass contour bottle with a plain red label (no brand text) "
-            "upright near center. Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, "
-            "reconstructing the underlying scene. Preserve exact camera angle and spatial layout."
+            "Preserve the one small glass contour bottle with a plain red label and red cap (no brand text) upright near "
+            "center foreground, the bearded man to the right of the bottle mid-stride with arms out in his short-sleeve "
+            "polo-style shirt with a small V-notch collar and horizontal tone-on-tone blue stripes (two shades of blue, "
+            "no white stripes) in front of the orange wooden house, and the dark tornado funnel with heavy flying debris "
+            "at upper left. Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, reconstructing "
+            "the underlying lawn and scene. Preserve exact low camera angle and spatial layout."
         ),
     },
     {
@@ -156,49 +192,49 @@ PILOT_SHOT_SPECS: list[dict[str, Any]] = [
         "has_main_character": True,
         "attach_character_anchor": False,
         "character_anchor_reason": (
-            "Exterior start frame shows the wide street, bare tree, and tornado funnel without the man "
-            "(new_subject_partway=True, man enters ~f741 inside the blue dining room); do NOT attach character anchor "
-            "to the exterior start frame—attach it only on the split View B / end-frame option."
+            "Exterior start frame shows the wide street, bare tree, tornado funnel and heavy debris without the man "
+            "(new_subject_partway=True, man runs toward camera inside the open-topped blue dining room from ~f741); "
+            "do NOT attach character anchor to the exterior start frame—attach it only on the split View B / end-frame option."
         ),
         "new_subject_partway": True,
         "subject_entry_frame": 741,
         "subject_entry_note": (
-            "Man enters the blue dining room around frame ~741; not visible in the exterior start frame."
+            "Man runs toward the camera inside the open-topped blue dining room from about frame ~741; not visible in the exterior start frame."
         ),
         "use_end_frame": False,
         "cinematography": {
-            "camera_height": "street/eye-level (~1.5m)",
-            "camera_angle": "level forward/lateral sweep past white house siding and over wall edge into interior",
+            "camera_height": "street/eye-level (~1.5m) rising high above the white house siding and wall edge",
+            "camera_angle": "level exterior street view rising and tilting downward over the siding and wall edge into an open-topped blue dining room",
             "lens_feel": "wide perspective (~24-28mm feel)",
-            "framing": "wide street with bare tree and funnel sweeping into medium-wide blue dining room with red-covered table",
+            "framing": "wide street with bare tree, tornado funnel and heavy flying debris sweeping above white siding and wall edge into an open-topped blue dining room with red-covered table and chairs",
             "subject_screen_position": (
-                "0.0s: tornado funnel center-back behind one bare tree on wide street (no man); "
-                "~f741: bearded man runs into blue dining room past the red-covered table"
+                "0.0s: tornado funnel and heavy flying debris center-back behind one bare tree on wide street (no man); "
+                "~f741: elevated view looks down into open-topped blue dining room as bearded man runs toward the camera past the red-covered table, chairs, and flying debris"
             ),
-            "body_pose": "0.0s: no person in exterior frame; ~f741: man mid-stride running into dining room",
-            "facial_expression": "urgent/alarmed expression as man runs into frame (~f741)",
+            "body_pose": "0.0s: no person in exterior frame; ~f741: man running toward the camera inside the open-topped dining room",
+            "facial_expression": "urgent/alarmed expression as man runs toward the camera (~f741)",
             "motion_timeline": [
-                "0.00-0.55s: wide street view with tornado funnel behind one bare tree",
-                "0.55-1.10s: fast lateral/forward sweep along white house siding and over a wall edge",
-                "1.10-1.70s: opens into blue dining room with red-covered table as bearded man runs in around f741",
+                "0.00-0.55s: wide street view with crosswalk, bare tree, tornado funnel and heavy flying debris",
+                "0.55-1.05s: camera rises and sweeps past white house siding and over the wall edge through swirling debris",
+                "1.05-1.70s: camera elevated above the siding and wall edge looks down into an open-topped blue dining room with a red table, chairs, and flying debris as the bearded man runs toward the camera from ~f741",
             ],
         },
         "camera_motion": (
-            "One continuous shot, no cuts: eye-level wide sweep immediately advancing from the wide street with funnel "
-            "behind one bare tree, gliding along white siding and over a wall edge into the blue dining room."
+            "One continuous shot, no cuts: wide street view with tornado funnel behind one bare tree and heavy flying debris "
+            "rises and sweeps past white house siding and over the wall edge, ending elevated above the wall looking down "
+            "into an open-topped blue dining room."
         ),
         "action_prompt": (
-            "One continuous shot, no cuts. Wide eye-level shot immediately sweeps forward and laterally from the wide "
-            "suburban street with a dark tornado funnel behind one bare tree, gliding fast along white house siding and "
-            "over a wall edge straight into a blue dining room with a red-covered table, where the bearded man in a white "
-            "and blue striped polo shirt, blue jeans, and red-and-white sneakers runs in around the final third with an "
-            "urgent expression. No brand text."
+            "One continuous shot, no cuts. Wide street view with crosswalk, bare tree, and a dark tornado funnel with heavy "
+            "flying debris rises and sweeps fast along white house siding and over the wall edge; elevated above the siding "
+            "and wall edge, the camera looks down into an open-topped blue dining room with a red table, wooden chairs, and "
+            "heavy flying debris as the bearded man in a short-sleeve polo-style shirt with a small V-notch collar and "
+            "horizontal tone-on-tone blue stripes (two shades of blue, no white stripes), blue jeans, and red-and-white "
+            "sneakers runs toward the camera from ~f741 with an urgent expression. No brand text."
         ),
         "start_frame_edit_prompt": (
-            "Re-render Image 1 in photorealistic live-action cinema style. "
-            f"{_RESTYLE_LOCK_CLAUSE} "
-            "Preserve the wide street, the tornado funnel behind one bare tree, and the white house siding edge. "
-            "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, reconstructing the underlying "
+            "Preserve the wide street, crosswalk, bare tree, white house siding edge, and tornado funnel with heavy flying "
+            "debris. Remove all burned-in captions, subtitles, emojis, and text overlays cleanly, reconstructing the underlying "
             "street/house geometry. No brand text."
         ),
         "t8_split_and_end_frame_options": {
@@ -207,26 +243,27 @@ PILOT_SHOT_SPECS: list[dict[str, Any]] = [
             "proposed_split": {
                 "description": (
                     "Split T8 into two matched views joined in assembly if a single take fails continuity: "
-                    "View A covers the exterior sweep (wide street, bare tree + funnel, white siding up to wall edge); "
-                    "View B covers the blue dining room (red-covered table) with the man running in around f741 "
-                    "(attaching character_anchor on View B)."
+                    "View A covers the exterior sweep (wide street, bare tree + funnel + heavy debris, rising over white siding and wall edge); "
+                    "View B looks down from above the siding and wall edge into the open-topped blue dining room (red table, chairs, flying debris) "
+                    "with the man running toward the camera from ~f741 (attaching character_anchor on View B)."
                 ),
                 "view_a_prompt": (
-                    "One continuous shot, no cuts. Immediately sweeps from the wide street with tornado funnel behind "
-                    "one bare tree along white house siding toward the wall edge. No brand text."
+                    "One continuous shot, no cuts. Wide street with tornado funnel behind one bare tree and heavy flying debris "
+                    "rises along white house siding toward the top of the wall edge. No brand text."
                 ),
                 "view_b_prompt": (
-                    "One continuous shot, no cuts. Inside the blue dining room with a red-covered table as the bearded "
-                    "man in a white and blue striped polo shirt, blue jeans, and red-and-white sneakers runs into frame. "
-                    "No brand text."
+                    "One continuous shot, no cuts. Elevated camera above the siding and wall edge looking down into an open-topped "
+                    "blue dining room with a red table, chairs, and heavy flying debris as the bearded man in a short-sleeve "
+                    "polo-style shirt with a small V-notch collar and horizontal tone-on-tone blue stripes (two shades of blue, "
+                    "no white stripes), blue jeans, and red-and-white sneakers runs toward the camera. No brand text."
                 ),
                 "view_b_attach_character_anchor": True,
                 "assembly_transition": "wipe",
             },
             "end_frame_option": {
                 "description": (
-                    "Alternative single-take end-frame guidance using an original-derived interior frame of the "
-                    "blue dining room with red-covered table and entering man (only if 0.90-1.10x retime holds)."
+                    "Alternative single-take end-frame guidance using an original-derived elevated view into the open-topped "
+                    "blue dining room with red table, chairs, flying debris, and man running toward the camera (only if 0.90-1.10x retime holds)."
                 ),
                 "use_end_frame": True,
                 "end_frame_attach_character_anchor": True,
@@ -1023,7 +1060,7 @@ def plan_pilot_clone(
     *,
     source_video: Path,
     run_dir: Path,
-    style_key: str = "clone_photoreal",
+    style_key: str = DEFAULT_CLONE_STYLE_KEY,
 ) -> dict[str, Any]:
     """Zero-spend `--plan-only` pilot planner: real transition detection, exact ref PNGs, and pilot manifest."""
     _validate_source_video_path(source_video)
@@ -1036,7 +1073,7 @@ def plan_pilot_clone(
     fps_den = probe["fps_den"]
     total_frames = probe["total_frames"]
     timebase = probe["r_frame_rate"]
-    style_desc = STYLE_WRAPPERS.get(style_key, STYLE_WRAPPERS["clone_photoreal"])
+    style_desc = _resolve_style_desc(style_key)
 
     # 1. Honest source_edit from real transitions (NO invented cuts at 8.45s or 15.62s)
     detected = detect_real_transitions(source_video, probe)
@@ -1305,6 +1342,7 @@ def plan_pilot_clone(
         "manifest_version": "pilot_v2",
         "plan_only": True,
         "paid_calls_executed": 0,
+        "style_key": style_key,
         "routing_policy": {
             "clone_provider": "vertex_ai_only",
             "auth_mode": "adc_only",
@@ -1376,7 +1414,7 @@ def pilot_manifest_to_run_manifest(
     pilot_manifest: dict[str, Any],
     *,
     run_dir: Path,
-    style_key: str = "clone_photoreal",
+    style_key: str = DEFAULT_CLONE_STYLE_KEY,
 ) -> dict[str, Any]:
     """Convert a reviewed pilot_manifest.json into a 3-shot execution manifest (T3, T5, T8 only)."""
     src_info = pilot_manifest["source_video"]
@@ -1438,7 +1476,8 @@ def pilot_manifest_to_run_manifest(
             }
         )
 
-    style_desc = STYLE_WRAPPERS.get(style_key, STYLE_WRAPPERS["clone_photoreal"])
+    eff_style_key = style_key or str(pilot_manifest.get("style_key") or DEFAULT_CLONE_STYLE_KEY)
+    style_desc = _resolve_style_desc(eff_style_key)
     run_manifest: dict[str, Any] = {
         "is_pilot": True,
         "source_video": str(source_video),
@@ -1450,6 +1489,7 @@ def pilot_manifest_to_run_manifest(
         "duration_sec": float(src_info["duration_sec"]),
         "aspect_ratio": str(src_info.get("aspect_ratio", "9:16")),
         "audio_path": None,  # Clone mode never muxes original audio; ElevenLabs track handles narration
+        "style_key": eff_style_key,
         "style_desc": style_desc,
         "world_bible": pilot_manifest.get("world_bible", dict(PILOT_WORLD_BIBLE)),
         "character_anchor": anchor_cfg,
@@ -1707,14 +1747,14 @@ def _vision_json_call(
 def analyze_shots_with_gemini(
     *,
     manifest: dict[str, Any],
-    style_key: str,
+    style_key: str = DEFAULT_CLONE_STYLE_KEY,
     gemini: Any,
     run_dir: Path,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
     """Extract World Bible and per-shot prompts via Vertex ADC vision; default to start-frame I2V."""
     shots = manifest["shots"]
-    style_desc = STYLE_WRAPPERS.get(style_key, STYLE_WRAPPERS["clone_photoreal"])
+    style_desc = _resolve_style_desc(style_key)
     veo_model = settings.vertex_veo_model if settings is not None else "veo-3.1-fast-generate-001"
 
     step = max(1, len(shots) // 6)
@@ -1744,6 +1784,7 @@ def analyze_shots_with_gemini(
         temperature=0.1,
     )
     manifest["world_bible"] = world_bible
+    manifest["style_key"] = style_key
     manifest["style_desc"] = style_desc
 
     for shot in shots:
@@ -1955,9 +1996,11 @@ def generate_clone_keyframes(
             )
         shot["start_keyframe_fingerprint"] = start_fp
 
-        # Fail-closed Layout & Identity QA bound to exact image bytes (missing "pass" field MUST fail)
+        # Fail-closed Layout, Identity & Style QA bound to exact image bytes (missing "pass" or style_pass=False MUST fail)
+        kf_style_key = str(manifest.get("style_key") or DEFAULT_CLONE_STYLE_KEY)
+        style_qa_q = _style_qa_clause(kf_style_key)
         kf_qa_fp = _fingerprint_inputs(
-            {"start_fp": start_fp, "vision_model": settings.vertex_vision_model},
+            {"start_fp": start_fp, "vision_model": settings.vertex_vision_model, "style_key": kf_style_key, "style_qa": True},
             file_paths=[Path(shot["orig_start"]), clone_start],
         )
         existing_kf_qa = shot.get("keyframe_qa")
@@ -1971,20 +2014,21 @@ def generate_clone_keyframes(
             qa = _vision_json_call(
                 vision_client=gemini,
                 step_key=f"clone_shot_{sid:03d}_kf_qa_{kf_qa_fp}",
-                stage="Clone Stage 3c: Keyframe Layout & Identity QA (Vertex ADC)",
+                stage="Clone Stage 3c: Keyframe Layout, Identity & Style QA (Vertex ADC)",
                 prompt=(
                     "Compare Image 1 (original frame) and Image 2 (cloned re-rendered frame). "
                     "Verify: (1) camera angle, perspective, character identity/clothing, and major object positions match Image 1 "
                     "without crop, zoom, or reframe, "
-                    "(2) all burned-in captions/text overlays are removed cleanly without artifacts. "
-                    'Return JSON ONLY: {"pass": true|false, "reason": "..."}'
+                    "(2) all burned-in captions/text overlays are removed cleanly without artifacts, "
+                    f"(3) {style_qa_q} "
+                    'Return JSON ONLY: {"pass": true|false, "style_pass": true|false, "reason": "..."}'
                 ),
                 image_paths=[Path(shot["orig_start"]), clone_start],
                 temperature=0.1,
             )
             qa["asset_fingerprint"] = start_fp
             qa["qa_fingerprint"] = kf_qa_fp
-        qa_passed = isinstance(qa, dict) and (qa.get("pass") is True)
+        qa_passed = _qa_passed(qa)
         shot["keyframe_qa"] = qa
         if not qa_passed:
             retry_est_usd = round(
@@ -1999,7 +2043,7 @@ def generate_clone_keyframes(
                 shot["needs_review"] = True
                 shot["keyframe_qa_status"] = "FLAGGED_FOR_REVIEW_CAP"
             else:
-                retry_reason = qa.get("reason", "missing pass or layout mismatch") if isinstance(qa, dict) else "invalid QA"
+                retry_reason = qa.get("reason", "missing pass, style mismatch, or layout mismatch") if isinstance(qa, dict) else "invalid QA"
                 retry_prompt = f"{start_prompt} FIX PREVIOUS ISSUE: {retry_reason}"
                 retry_kf_fp = _fingerprint_inputs(
                     {
@@ -2026,7 +2070,7 @@ def generate_clone_keyframes(
                 clone_start = retry_start
                 shot["start_keyframe_fingerprint"] = retry_kf_fp
                 kf_retry_qa_fp = _fingerprint_inputs(
-                    {"retry_kf_fp": retry_kf_fp, "vision_model": settings.vertex_vision_model},
+                    {"retry_kf_fp": retry_kf_fp, "vision_model": settings.vertex_vision_model, "style_key": kf_style_key, "style_qa": True},
                     file_paths=[Path(shot["orig_start"]), clone_start],
                 )
                 qa_retry = _vision_json_call(
@@ -2035,7 +2079,8 @@ def generate_clone_keyframes(
                     stage="Clone Stage 3c: Keyframe Retry QA (Vertex ADC)",
                     prompt=(
                         "Compare Image 1 (original frame) and Image 2 (retried cloned frame). "
-                        'Return JSON ONLY: {"pass": true|false, "reason": "..."}'
+                        f"Verify layout/identity, caption removal, and: {style_qa_q} "
+                        'Return JSON ONLY: {"pass": true|false, "style_pass": true|false, "reason": "..."}'
                     ),
                     image_paths=[Path(shot["orig_start"]), clone_start],
                     temperature=0.1,
@@ -2043,7 +2088,7 @@ def generate_clone_keyframes(
                 qa_retry["asset_fingerprint"] = retry_kf_fp
                 qa_retry["qa_fingerprint"] = kf_retry_qa_fp
                 shot["keyframe_qa_retry"] = qa_retry
-                if not isinstance(qa_retry, dict) or qa_retry.get("pass") is not True:
+                if not _qa_passed(qa_retry):
                     shot["needs_review"] = True
                     shot["keyframe_qa_status"] = "FLAGGED_FOR_REVIEW"
                 else:
@@ -2199,7 +2244,7 @@ def find_best_in_point(
             min(n_samples - 1, max(0, int(round((ss + win_dur * (i / 4.0)) * sample_fps))))
             for i in range(5)
         ]
-        # 1) Grayscale & edge SSIM (structural layout match, invariant to photoreal lighting shifts)
+        # 1) Grayscale & edge SSIM (structural layout match, invariant to relighting shifts)
         gray_ssims = [
             float(ssim(decoded_grays[s_i], ref_grays[p_i], data_range=255))
             for p_i, s_i in enumerate(sample_idxs)
@@ -2266,6 +2311,7 @@ def _run_retained_window_qa(
     attempt_tag: str,
     vision_model: str = "",
     video_fingerprint: str = "",
+    style_key: str = DEFAULT_CLONE_STYLE_KEY,
 ) -> dict[str, Any]:
     """Compare retained Veo slice [trim_start, trim_start + window_dur] against matching original window."""
     sid = shot["id"]
@@ -2281,6 +2327,8 @@ def _run_retained_window_qa(
             "trim_start_sec": round(trim_start_sec, 3),
             "window_dur": round(window_dur, 3),
             "vision_model": vision_model,
+            "style_key": style_key,
+            "style_qa": True,
             "measured_cam": measured_cam,
         },
         file_paths=[raw_mp4, Path(shot["orig_strip"])] + ([orig_dense] if orig_dense and orig_dense.exists() else []),
@@ -2318,11 +2366,12 @@ def _run_retained_window_qa(
         f"angle={cinema.get('camera_angle', '')}, pose={cinema.get('body_pose', '')}."
         if cinema else ""
     )
+    style_qa_q = _style_qa_clause(style_key)
 
     qa = _vision_json_call(
         vision_client=vision_client,
         step_key=f"clone_shot_{sid:03d}_vid_qa_{attempt_tag}_{vqa_fp}",
-        stage="Clone Stage 4b: Retained-Window 5-Frame + Dense Action QA (Vertex ADC)",
+        stage="Clone Stage 4b: Retained-Window 5-Frame + Dense Action + Style QA (Vertex ADC)",
         prompt=(
             f"Compare the retained Veo window [{trim_start_sec:.2f}s, {trim_end:.2f}s] (span {window_dur:.2f}s) "
             f"against the matching ORIGINAL window ({shot.get('test_id', sid)}). "
@@ -2331,16 +2380,17 @@ def _run_retained_window_qa(
             f"Action cue tolerance is ~{ACTION_CUE_TOLERANCE_SEC:.1f}s. Verify: "
             "(1) camera path, pan/tilt/zoom direction & speed match Image 1 and expected camera motion without cuts, "
             "(2) main action cues, subject screen position, and body pose align within 0.3s, "
-            "(3) character identity/props remain coherent without severe glitches, brand text, or captions. "
-            'Return JSON ONLY: {"pass": true|false, "cue_offset_sec": 0.0, '
-            '"diagnosis": "ok"|"timing_shift"|"bad_still"|"prompt_drift"|"last_frame_artifact", "reason": "..."}'
+            "(3) character identity/props remain coherent without severe glitches, brand text, or captions, "
+            f"(4) {style_qa_q} "
+            'Return JSON ONLY: {"pass": true|false, "style_pass": true|false, "cue_offset_sec": 0.0, '
+            '"diagnosis": "ok"|"timing_shift"|"bad_still"|"prompt_drift"|"last_frame_artifact"|"style_drift", "reason": "..."}'
         ),
         image_paths=imgs,
         temperature=0.1,
     )
     if not isinstance(qa, dict):
-        qa = {"pass": False, "diagnosis": "prompt_drift", "reason": "Non-dict QA output"}
-    qa["passed"] = (qa.get("pass") is True)
+        qa = {"pass": False, "style_pass": False, "diagnosis": "prompt_drift", "reason": "Non-dict QA output"}
+    qa["passed"] = _qa_passed(qa)
     qa["video_fingerprint"] = video_fingerprint
     qa["qa_fingerprint"] = vqa_fp
     qa["evaluated_window"] = [round(trim_start_sec, 3), round(trim_end, 3)]
@@ -2370,16 +2420,15 @@ def generate_clone_videos(
     vid_dir.mkdir(parents=True, exist_ok=True)
     kf_dir = run_dir / "clone_keyframes"
     aspect_ratio = manifest["aspect_ratio"]
-    style_desc = manifest["style_desc"]
+    run_style_key = str(manifest.get("style_key") or DEFAULT_CLONE_STYLE_KEY)
+    style_desc = manifest.get("style_desc") or _resolve_style_desc(run_style_key)
 
     for shot in manifest["shots"]:
         sid = shot["id"]
         # Block Veo generation if keyframe QA failed or is missing
         kf_qa = shot.get("keyframe_qa")
         kf_retry = shot.get("keyframe_qa_retry")
-        kf_ok = (isinstance(kf_qa, dict) and kf_qa.get("pass") is True) or (
-            isinstance(kf_retry, dict) and kf_retry.get("pass") is True
-        )
+        kf_ok = _qa_passed(kf_qa) or _qa_passed(kf_retry)
         if not kf_ok:
             raise ValueError(
                 f"Shot {sid}: Veo generation BLOCKED because keyframe_qa is missing or failed "
@@ -2405,10 +2454,15 @@ def generate_clone_videos(
             )
             else ""
         )
+        veo_style_clause = (
+            f"Style: {style_desc}."
+            if run_style_key == "clone_photoreal"
+            else _VEO_3D_STYLE_SENTENCE
+        )
         prompt = (
             f"One continuous shot, no cuts. {ana.get('action_prompt', '')}{measured_clause} "
             f"Camera: {ana.get('camera_motion', 'match reference')}. "
-            f"Style: {style_desc}."
+            f"{veo_style_clause}"
         ).strip()
 
         veo_inputs = [start_img] + ([end_img] if end_img is not None else [])
@@ -2457,6 +2511,7 @@ def generate_clone_videos(
             attempt_tag="try0",
             vision_model=settings.vertex_vision_model,
             video_fingerprint=veo_fp,
+            style_key=run_style_key,
         )
 
         # 1) Shift trim locally ($0) before any re-spend if cue offset or timing_shift diagnosed
@@ -2483,6 +2538,7 @@ def generate_clone_videos(
                     attempt_tag="trimshift",
                     vision_model=settings.vertex_vision_model,
                     video_fingerprint=veo_fp,
+                    style_key=run_style_key,
                 )
                 shot["trim_shift_qa"] = qa_shift
                 if qa_shift["passed"]:
@@ -2602,6 +2658,7 @@ def generate_clone_videos(
                     attempt_tag="retry",
                     vision_model=settings.vertex_vision_model,
                     video_fingerprint=retry_veo_fp,
+                    style_key=run_style_key,
                 )
                 shot["qa_status"] = "PASSED_DIAGNOSED_RETRY" if qa["passed"] else "FLAGGED_FOR_REVIEW"
                 shot["needs_review"] = not qa["passed"]
@@ -2696,19 +2753,17 @@ def assemble_cloned_video(
 
     for shot in manifest["shots"]:
         sid = shot["id"]
-        # Strict fail-closed QA gate: failed or missing QA MUST BLOCK assembly
+        # Strict fail-closed QA gate: failed or missing QA (including style_pass=False) MUST BLOCK assembly
         kf_qa = shot.get("keyframe_qa")
         kf_retry = shot.get("keyframe_qa_retry")
-        kf_ok = (isinstance(kf_qa, dict) and kf_qa.get("pass") is True) or (
-            isinstance(kf_retry, dict) and kf_retry.get("pass") is True
-        )
+        kf_ok = _qa_passed(kf_qa) or _qa_passed(kf_retry)
         if not kf_ok:
             raise ValueError(
                 f"Shot {sid}: assembly BLOCKED because keyframe_qa is missing or failed "
                 f"(status={shot.get('keyframe_qa_status')})."
             )
         vid_qa = shot.get("video_qa")
-        if not isinstance(vid_qa, dict) or vid_qa.get("pass") is not True or shot.get("needs_review"):
+        if not _qa_passed(vid_qa) or shot.get("needs_review"):
             raise ValueError(
                 f"Shot {sid}: assembly BLOCKED because video_qa is missing, failed, or flagged for review "
                 f"(qa_status={shot.get('qa_status')})."
@@ -2868,3 +2923,265 @@ def dry_run_clone_cost(manifest: dict[str, Any], settings: Settings) -> dict[str
     print(f"VEO 3.1 FAST SUBTOTAL  : ${vid_est:.4f}")
     print(f"ESTIMATED TOTAL        : ${total:.4f} (Google cap=${cap:.2f})\n")
     return {"kf_est_usd": round(kf_est, 4), "vid_est_usd": round(vid_est, 4), "total_est_usd": total}
+
+
+def _extract_eval_comparison_frame(video_path: Path, timestamp_sec: float, out_path: Path) -> Path:
+    """Extract an evaluation-only comparison frame from --compare-clone (NEVER a generation input)."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-ss", f"{max(0.0, timestamp_sec):.3f}",
+            "-i", str(video_path), "-frames:v", "1", "-q:v", "2", str(out_path),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    if not out_path.exists() or out_path.stat().st_size == 0:
+        raise RuntimeError(f"Failed to extract evaluation comparison frame at {timestamp_sec:.3f}s from {video_path}")
+    return out_path
+
+
+def _stitch_labeled_contact_sheet(
+    panels: list[tuple[str, Path]],
+    out_path: Path,
+) -> Path:
+    """Stitch [original | zackd_clone | semi_realistic_cgi | clone_photoreal | optional eval clone] contact sheet."""
+    from PIL import ImageDraw, ImageFont
+
+    with Image.open(panels[0][1]) as base_im:
+        w0, h0 = base_im.size
+    header_h = 36
+    canvas = Image.new("RGB", (w0 * len(panels), h0 + header_h), (18, 20, 26))
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default()
+
+    for idx, (label, panel_path) in enumerate(panels):
+        with Image.open(panel_path) as im:
+            rgb = im.convert("RGB")
+            if rgb.size != (w0, h0):
+                rgb = rgb.resize((w0, h0), Image.Resampling.LANCZOS)
+        x0 = idx * w0
+        canvas.paste(rgb, (x0, header_h))
+        draw.text((x0 + 12, 10), label, fill=(240, 244, 248), font=font)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path)
+    if not out_path.exists() or out_path.stat().st_size == 0:
+        raise RuntimeError(f"Saved style contact sheet is missing or empty: {out_path}")
+    return out_path
+
+
+def plan_style_test(
+    *,
+    source_video: Path,
+    run_dir: Path,
+    compare_clone: Path | None = None,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Zero-Veo, zero-spend style-test planner for f468 (T5) and f253 (T3) across 3 style keys."""
+    _validate_source_video_path(source_video)
+    if not source_video.exists():
+        raise FileNotFoundError(f"Source video not found: {source_video}")
+    if compare_clone is not None and not compare_clone.exists():
+        raise FileNotFoundError(f"Comparison clone video not found: {compare_clone}")
+
+    cfg = settings or Settings()
+    probe = probe_video_exact(source_video)
+    fps_num = int(probe["fps_num"])
+    fps_den = int(probe["fps_den"])
+    total_frames = int(probe["total_frames"])
+    aspect_ratio = probe.get("aspect_ratio") or _detect_aspect_ratio(int(probe["width"]), int(probe["height"]))
+
+    style_dir = run_dir / "style_test"
+    style_dir.mkdir(parents=True, exist_ok=True)
+
+    spec_by_id = {s["test_id"]: s for s in PILOT_SHOT_SPECS}
+    target_specs = [
+        {"test_id": "T5", "target_frame": 468, "label": "bottle_start"},
+        {"test_id": "T3", "target_frame": 253, "label": "tilt_up_start"},
+    ]
+    extract_indices = [
+        min(max(0, total_frames - 1), t["target_frame"]) for t in target_specs
+    ]
+    frame_map = _extract_frames_single_pass(source_video, extract_indices, style_dir)
+    _cleanup_temp_files(style_dir)
+
+    frames_plan: list[dict[str, Any]] = []
+    total_output_usd = 0.0
+    total_input_usd = 0.0
+    per_frame_output_usd = round(len(STYLE_TEST_KEYS) * cfg.cost_nano_banana_3_output, 4)
+    per_frame_input_usd = round(len(STYLE_TEST_KEYS) * cfg.cost_nano_banana_image_input, 4)
+
+    for t_info, f_idx in zip(target_specs, extract_indices):
+        tid = t_info["test_id"]
+        orig_png = style_dir / f"orig_{tid}_f{f_idx:06d}.png"
+        if not orig_png.exists():
+            frame_map[f_idx].save(orig_png)
+        if not orig_png.exists() or orig_png.stat().st_size == 0:
+            raise RuntimeError(f"Extracted style-test PNG missing or empty: {orig_png}")
+
+        base_edit_prompt = str(spec_by_id[tid]["start_frame_edit_prompt"]).strip()
+        variants: list[dict[str, Any]] = []
+        for s_key in STYLE_TEST_KEYS:
+            style_desc = _resolve_style_desc(s_key)
+            prompt = (
+                f"Re-render Image 1 in {style_desc}. {_RESTYLE_LOCK_CLAUSE} "
+                "Remove all burned-in captions, subtitles, emojis, and text overlays cleanly. "
+                "Strictly preserve Image 1's exact camera angle, spatial layout, character pose, and object positions. "
+                f"{base_edit_prompt}"
+            ).strip()
+            fp = _fingerprint_inputs(
+                {
+                    "test_id": tid,
+                    "frame_index": f_idx,
+                    "style_key": s_key,
+                    "model": cfg.vertex_nano_banana_model,
+                    "location": cfg.vertex_global_location,
+                    "aspect_ratio": aspect_ratio,
+                    "prompt": prompt,
+                },
+                file_paths=[orig_png],
+            )
+            out_png = style_dir / f"{tid}_f{f_idx:06d}_{s_key}_{fp}.png"
+            variants.append(
+                {
+                    "style_key": s_key,
+                    "style_wrapper": style_desc,
+                    "prompt": prompt,
+                    "fingerprint": fp,
+                    "step_key": f"style_test_{tid}_f{f_idx:06d}_{s_key}_{fp}",
+                    "image_paths": [str(orig_png)],
+                    "output_path": str(out_png),
+                }
+            )
+
+        total_output_usd = round(total_output_usd + per_frame_output_usd, 4)
+        total_input_usd = round(total_input_usd + per_frame_input_usd, 4)
+        frames_plan.append(
+            {
+                "frame_id": f"{tid}_f{f_idx}",
+                "test_id": tid,
+                "label": t_info["label"],
+                "frame_index": f_idx,
+                "timestamp_sec": _frame_to_sec(f_idx, fps_num, fps_den),
+                "original_frame_path": str(orig_png),
+                "generation_inputs": [str(orig_png)],
+                "variants": variants,
+                "contact_sheet_path": str(style_dir / f"style_contact_sheet_{tid}_f{f_idx:06d}.png"),
+                "cost_estimate_usd": {
+                    "variants_count": len(variants),
+                    "nano_banana_1k_output_usd": per_frame_output_usd,
+                    "nano_banana_image_input_usd": per_frame_input_usd,
+                    "frame_total_est_usd": round(per_frame_output_usd + per_frame_input_usd, 4),
+                    "veo_calls": 0,
+                },
+            }
+        )
+
+    total_est_usd = round(total_output_usd + total_input_usd, 4)
+    plan: dict[str, Any] = {
+        "mode": "style_test",
+        "plan_only": True,
+        "paid_calls_executed": 0,
+        "veo_calls": 0,
+        "provider": "vertex_ai_only",
+        "model": cfg.vertex_nano_banana_model,
+        "style_keys": list(STYLE_TEST_KEYS),
+        "source_video": {
+            "path": str(source_video),
+            "width": int(probe["width"]),
+            "height": int(probe["height"]),
+            "aspect_ratio": aspect_ratio,
+            "timebase": probe["r_frame_rate"],
+            "fps_num": fps_num,
+            "fps_den": fps_den,
+            "total_frames": total_frames,
+        },
+        "evaluation_only_compare_clone": str(compare_clone) if compare_clone is not None else None,
+        "compare_clone_is_generation_input": False,
+        "frames": frames_plan,
+        "cost_summary_usd": {
+            "frames_count": len(frames_plan),
+            "variants_per_frame": len(STYLE_TEST_KEYS),
+            "total_stills_count": len(frames_plan) * len(STYLE_TEST_KEYS),
+            "per_frame_output_usd": per_frame_output_usd,
+            "per_frame_input_usd": per_frame_input_usd,
+            "per_frame_total_est_usd": round(per_frame_output_usd + per_frame_input_usd, 4),
+            "total_output_usd": total_output_usd,
+            "total_input_usd": total_input_usd,
+            "total_est_usd": total_est_usd,
+            "veo_calls": 0,
+            "veo_usd": 0.0,
+            "cap_usd": cfg.max_google_run_cost_usd,
+        },
+    }
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "style_test_plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    return plan
+
+
+def execute_style_test(
+    *,
+    plan: dict[str, Any],
+    settings: Settings,
+    run_dir: Path,
+    vertex_client: Any,
+    ledger: CostLedger,
+    compare_clone: Path | None = None,
+) -> dict[str, Any]:
+    """Generate Nano Banana 3 style variants (ZERO Veo calls) and build labeled comparison contact sheets."""
+    if vertex_client is None:
+        raise RuntimeError("VertexClient is required to execute style-test")
+    _validate_source_video_path(Path(plan["source_video"]["path"]))
+
+    est_total = float(plan["cost_summary_usd"]["total_est_usd"])
+    if (google_exposure_usd(ledger) + est_total) > settings.max_google_run_cost_usd:
+        raise ValueError(
+            f"Style test estimated cost (${est_total:.4f}) would exceed MAX_GOOGLE_RUN_COST_USD (${settings.max_google_run_cost_usd:.2f})"
+        )
+
+    aspect_ratio = str(plan["source_video"]["aspect_ratio"])
+    style_dir = run_dir / "style_test"
+    eval_clone = compare_clone or (
+        Path(plan["evaluation_only_compare_clone"]) if plan.get("evaluation_only_compare_clone") else None
+    )
+    if eval_clone is not None and not eval_clone.exists():
+        raise FileNotFoundError(f"Comparison clone video not found: {eval_clone}")
+
+    contact_sheets: list[str] = []
+    for f_entry in plan["frames"]:
+        orig_png = Path(f_entry["original_frame_path"])
+        panels: list[tuple[str, Path]] = [("ORIGINAL", orig_png)]
+        for var in f_entry["variants"]:
+            out_png = Path(var["output_path"])
+            if not out_png.exists():
+                _render_nano_banana_frame(
+                    step_key=var["step_key"],
+                    stage=f"Style Test: {f_entry['frame_id']} [{var['style_key']}] (Nano Banana 3)",
+                    prompt=var["prompt"],
+                    image_paths=[orig_png],  # Original PNG is the ONLY generation input
+                    out_path=out_png,
+                    aspect_ratio=aspect_ratio,
+                    backend="vertex",
+                    vertex_client=vertex_client,
+                )
+            panels.append((var["style_key"], out_png))
+
+        if eval_clone is not None:
+            eval_png = style_dir / f"eval_compare_{f_entry['test_id']}_f{int(f_entry['frame_index']):06d}.png"
+            _extract_eval_comparison_frame(eval_clone, float(f_entry["timestamp_sec"]), eval_png)
+            panels.append(("AI CLONE (EVAL)", eval_png))
+            f_entry["eval_compare_frame_path"] = str(eval_png)
+
+        sheet_path = Path(f_entry["contact_sheet_path"])
+        _stitch_labeled_contact_sheet(panels, sheet_path)
+        contact_sheets.append(str(sheet_path))
+
+    result = {
+        **plan,
+        "plan_only": False,
+        "veo_calls": 0,
+        "contact_sheets": contact_sheets,
+    }
+    (run_dir / "style_test_results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return result

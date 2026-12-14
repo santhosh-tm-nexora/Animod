@@ -30,6 +30,13 @@ STYLE_WRAPPERS = {
         "volumetric atmosphere, realistic lighting and shadows; restyle only — preserve exact perspective, "
         "focal length, camera angle, and subject scale; NO cartoon shading, NO low-poly geometry, NO text, NO watermarks"
     ),
+    "zackd_clone": (
+        "polished high-end 3D CGI render in the same visual family as the source frame: "
+        "stylized rendered characters with smooth skin and fabric shading (not live-action photography), "
+        "clean game-engine-quality materials, dramatic overcast storm lighting, "
+        "volumetric dust and cloud detail in the funnel; keep the source's character design, colors and layout; "
+        "NO live-action photography, NO film grain, NO text, NO watermarks"
+    ),
 }
 
 

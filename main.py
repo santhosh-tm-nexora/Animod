@@ -16,11 +16,13 @@ from src.cloner import (
     assemble_cloned_video,
     build_side_by_side_comparison,
     dry_run_clone_cost,
+    execute_style_test,
     generate_clone_keyframes,
     generate_clone_videos,
     ingest_and_segment_video,
     pilot_manifest_to_run_manifest,
     plan_pilot_clone,
+    plan_style_test,
 )
 from src.config import RUNS_DIR, Settings
 from src.fal_queue import FalQueueClient
@@ -433,6 +435,101 @@ def _execute_clone_pipeline(
     _print_report(run_dir, ledger)
 
 
+def _execute_style_test_pipeline(
+    *,
+    source_video: Path,
+    run_id: str,
+    compare_clone: str = "",
+    plan_only: bool = False,
+    approve: bool = False,
+) -> None:
+    _validate_source_video_path(source_video)
+    if not source_video.exists():
+        sys.exit(f"ERROR: Source video not found: {source_video}")
+
+    compare_path = Path(compare_clone) if compare_clone else None
+    if compare_path is not None and not compare_path.exists():
+        sys.exit(f"ERROR: Comparison clone video not found: {compare_path}")
+
+    run_dir = RUNS_DIR / run_id
+    plan_path = run_dir / "style_test_plan.json"
+    if plan_path.exists() and not plan_only:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        recorded_src = plan.get("source_video", {}).get("path", "")
+        if recorded_src:
+            _validate_source_video_path(Path(recorded_src))
+    else:
+        print(f"[Style Test] Probing & extracting f468 (T5) + f253 (T3) -> {run_dir}")
+        plan = plan_style_test(
+            source_video=source_video,
+            run_dir=run_dir,
+            compare_clone=compare_path,
+        )
+
+    cs = plan["cost_summary_usd"]
+    print(f"Style variants : {', '.join(plan['style_keys'])} (ZERO Veo calls)")
+    for f_entry in plan["frames"]:
+        fc = f_entry["cost_estimate_usd"]
+        print(
+            f"  {f_entry['frame_id']} (t={f_entry['timestamp_sec']:.2f}s): "
+            f"{fc['variants_count']} variants (${fc['nano_banana_1k_output_usd']:.3f} + input) "
+            f"<- {f_entry['original_frame_path']}"
+        )
+    print(
+        f"Estimated total: ${cs['total_est_usd']:.4f} "
+        f"(${cs['per_frame_output_usd']:.3f}/frame + input; total output=${cs['total_output_usd']:.3f} + "
+        f"input=${cs['total_input_usd']:.3f}; Veo calls={cs['veo_calls']}; cap=${cs['cap_usd']:.2f})"
+    )
+
+    if plan_only:
+        print(f"Paid calls executed: {plan['paid_calls_executed']}")
+        print(f"Style test plan saved: {plan_path}")
+        return
+
+    if not approve:
+        confirmed = False
+        if sys.stdin.isatty():
+            reply = input("Type 'approve' to generate 6 Nano Banana 3 style stills (ZERO Veo calls): ")
+            confirmed = reply.strip().lower() in {"approve", "y", "yes"}
+        if not confirmed:
+            cmp_flag = f' --compare-clone "{compare_clone}"' if compare_clone else ""
+            print(
+                "\n[PAUSED BEFORE NANO BANANA SPEND] Review style_test_plan.json, then approve with:\n"
+                f'  python main.py style-test --input "{source_video}" --run-id {run_id}{cmp_flag} --approve'
+            )
+            return
+
+    settings = Settings()
+    missing = settings.validate_keys(clone_mode=True, require_elevenlabs=False)
+    if missing:
+        sys.exit(f"ERROR: Missing required API keys in .env: {', '.join(missing)}")
+
+    from src.vertex_client import VertexClient, check_vertex_access
+
+    ledger = CostLedger(run_dir, max_run_cost_usd=settings.max_run_cost_usd)
+    vertex_client = VertexClient(settings, ledger)
+    access = check_vertex_access(settings)
+    if not access.get("ok"):
+        print(json.dumps(access, indent=2), file=sys.stderr)
+        sys.exit(
+            "ABORTED: Vertex AI preflight access check failed before any paid call: "
+            + "; ".join(access.get("errors", []))
+        )
+
+    res = execute_style_test(
+        plan=plan,
+        settings=settings,
+        run_dir=run_dir,
+        vertex_client=vertex_client,
+        ledger=ledger,
+        compare_clone=compare_path,
+    )
+    print("\n=== STYLE TEST CONTACT SHEETS (ZERO VEO CALLS) ===")
+    for sheet in res["contact_sheets"]:
+        print(f"  Contact sheet: {sheet}")
+    _print_report(run_dir, ledger)
+
+
 def _print_report(run_dir: Path, ledger: CostLedger, summary: dict | None = None) -> None:
     print("\n=== PER-REQUEST COST LEDGER ===")
     for row in ledger.summary_rows():
@@ -493,7 +590,11 @@ def main() -> None:
         default="vertex",
         help="Clone Mode routes ONLY through Vertex AI ('vertex')",
     )
-    p_clone.add_argument("--style", default="clone_photoreal", help="Target style key (e.g. clone_photoreal, semi_realistic_cgi)")
+    p_clone.add_argument(
+        "--style",
+        default="zackd_clone",
+        help="Target style key (default: zackd_clone; e.g. zackd_clone, semi_realistic_cgi, or clone_photoreal [live-action experiment, not the target look])",
+    )
     p_clone.add_argument("--scene-threshold", type=float, default=0.30, help="FFmpeg scene cut threshold (0.15-0.50)")
     p_clone.add_argument("--pilot", action="store_true", help="Scope Clone Mode to the 3-shot tornado pilot (T3, T5, T8)")
     p_clone.add_argument("--plan-only", action="store_true", help="Zero-spend local planning: probe source, extract exact reference PNGs, and build manifest")
@@ -503,6 +604,17 @@ def main() -> None:
     p_clone.add_argument("--compare-right", default="", help="Optional comparison-only right-panel MP4 path for side-by-side (never a generation input)")
     p_clone.add_argument("--narration-script", default="", help="Optional ElevenLabs narration script text or file path for Clone Mode")
     p_clone.add_argument("--no-audio", action="store_true", help="Keep Clone Mode output silent (no ElevenLabs narration)")
+
+    p_style = sub.add_parser("style-test", help="Zero-Veo Nano Banana 3 style comparison on f468 (T5) and f253 (T3)")
+    p_style.add_argument("--input", required=True, help="Path to source MP4 video")
+    p_style.add_argument("--run-id", default="", help="Optional existing run_id to resume")
+    p_style.add_argument(
+        "--compare-clone",
+        default="",
+        help="Optional evaluation-only AI-clone MP4 path for rightmost contact-sheet panel (NEVER a generation input)",
+    )
+    p_style.add_argument("--plan-only", action="store_true", help="Zero-spend planning: extract PNGs and write style_test_plan.json")
+    p_style.add_argument("--approve", action="store_true", help="Approve Nano Banana 3 spend (~$0.204 + input charges; ZERO Veo calls)")
 
     args = parser.parse_args()
     settings = Settings()
@@ -581,6 +693,14 @@ def main() -> None:
             approve=args.approve,
             compare_right=args.compare_right,
             narration_script=args.narration_script,
+        )
+    elif args.cmd == "style-test":
+        _execute_style_test_pipeline(
+            source_video=Path(args.input),
+            run_id=args.run_id or _new_run_id("style_test"),
+            compare_clone=args.compare_clone,
+            plan_only=args.plan_only,
+            approve=args.approve,
         )
 
 

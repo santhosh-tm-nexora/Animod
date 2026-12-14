@@ -167,7 +167,7 @@ def test_plan_only_makes_zero_network_calls(
         source_video=src_video,
         run_id="pilot_test",
         backend="vertex",
-        style_key="clone_photoreal",
+        style_key="zackd_clone",
         scene_threshold=0.30,
         dry_run=False,
         side_by_side=False,
@@ -305,7 +305,7 @@ def test_full_clone_dry_run_makes_zero_network_calls(
         source_video=src_video,
         run_id="full_dry_run",
         backend="vertex",
-        style_key="clone_photoreal",
+        style_key="zackd_clone",
         scene_threshold=0.30,
         dry_run=True,
         side_by_side=False,
@@ -341,7 +341,8 @@ def test_cloner_fingerprint_invalidation_on_prompt_or_image_bytes(tmp_path: Path
     def _make_manifest(prompt_text: str) -> dict[str, Any]:
         return {
             "aspect_ratio": "9:16",
-            "style_desc": "photorealistic",
+            "style_key": "zackd_clone",
+            "style_desc": "polished 3D CGI render",
             "world_bible": {"main_subject": "man", "best_anchor_shot_id": 1},
             "shots": [
                 {
