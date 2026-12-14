@@ -25,6 +25,11 @@ STYLE_WRAPPERS = {
         "matte 3D clay Blender Cycles render, clean mannequin proportions, soft studio lighting, "
         "smooth solid colors; NO photorealistic skin, NO motion blur, NO text, NO extra limbs"
     ),
+    "clone_photoreal": (
+        "photorealistic live-action cinema render, realistic human skin and hair, natural fabric textures, "
+        "volumetric atmosphere, realistic lighting and shadows, 35mm lens; "
+        "NO cartoon shading, NO low-poly geometry, NO text, NO watermarks"
+    ),
 }
 
 
@@ -54,6 +59,47 @@ class Settings:
     ltx_video_model: str = field(
         default_factory=lambda: os.getenv("LTX_VIDEO_MODEL", "fal-ai/ltx-2.3-22b/image-to-video")
     )
+    nano_banana_model: str = field(
+        default_factory=lambda: os.getenv("NANO_BANANA_MODEL", "gemini-2.5-flash-image")
+    )
+    veo_model: str = field(
+        default_factory=lambda: os.getenv("VEO_MODEL", "veo-3.1-fast-generate-001")
+    )
+    fal_nano_banana_model: str = field(
+        default_factory=lambda: os.getenv("FAL_NANO_BANANA_MODEL", "fal-ai/gemini-25-flash-image/edit")
+    )
+    fal_veo_model: str = field(
+        default_factory=lambda: os.getenv("FAL_VEO_MODEL", "fal-ai/veo3.1/first-last-frame-to-video")
+    )
+    clone_backend: str = field(
+        default_factory=lambda: os.getenv("CLONE_BACKEND", "vertex")
+    )
+
+    # Google Cloud Vertex AI (ADC) Settings for Clone Mode
+    vertex_project_id: str = field(
+        default_factory=lambda: (
+            os.getenv("VERTEX_PROJECT_ID")
+            or os.getenv("GOOGLE_CLOUD_PROJECT")
+            or os.getenv("GCP_PROJECT")
+            or ""
+        )
+    )
+    vertex_global_location: str = field(
+        default_factory=lambda: os.getenv("VERTEX_GLOBAL_LOCATION", "global")
+    )
+    vertex_veo_location: str = field(
+        default_factory=lambda: os.getenv("VERTEX_VEO_LOCATION", "us-central1")
+    )
+    vertex_nano_banana_model: str = field(
+        default_factory=lambda: os.getenv("VERTEX_NANO_BANANA_MODEL", "gemini-nano-banana-3")
+    )
+    vertex_nano_banana_fallback_model: str = "gemini-nano-banana-2.1"
+    allow_nano_banana_fallback: bool = field(
+        default_factory=lambda: os.getenv("ALLOW_NANO_BANANA_FALLBACK", "").strip().lower() in {"1", "true", "yes"}
+    )
+    vertex_veo_model: str = field(
+        default_factory=lambda: os.getenv("VERTEX_VEO_MODEL", "veo-3.1-fast-generate-001")
+    )
     elevenlabs_model: str = field(
         default_factory=lambda: os.getenv("ELEVENLABS_MODEL", "eleven_flash_v2_5")
     )
@@ -70,6 +116,9 @@ class Settings:
     max_run_cost_usd: float = field(
         default_factory=lambda: float(os.getenv("MAX_RUN_COST_USD", "7.50"))
     )
+    max_google_run_cost_usd: float = field(
+        default_factory=lambda: float(os.getenv("MAX_GOOGLE_RUN_COST_USD", "6.00"))
+    )
 
     # Unit Cost Table (USD)
     cost_flux_1k: float = 0.048
@@ -77,6 +126,10 @@ class Settings:
     cost_h3_max_5s: float = 0.40
     cost_ltx_5s: float = 0.18
     cost_kling_silent_per_sec: float = 0.07
+    cost_nano_banana_image: float = 0.039
+    cost_nano_banana_3_output: float = 0.034
+    cost_nano_banana_image_input: float = 0.002
+    cost_veo_per_sec: float = 0.08
     cost_elevenlabs_per_1k_chars: float = 0.04
     cost_gemini_flash_estimate_per_call: float = 0.002
 
@@ -94,12 +147,18 @@ class Settings:
     def style_wrapper(self) -> str:
         return STYLE_WRAPPERS.get(self.style_mode, STYLE_WRAPPERS["semi_realistic_cgi"])
 
-    def validate_keys(self, *, require_fal: bool = True) -> list[str]:
+    def validate_keys(
+        self,
+        *,
+        require_gemini: bool = True,
+        require_fal: bool = True,
+        require_elevenlabs: bool = True,
+    ) -> list[str]:
         missing = []
-        if not self.gemini_api_key:
+        if require_gemini and not self.gemini_api_key:
             missing.append("GEMINI_API_KEY")
         if require_fal and not self.fal_key:
             missing.append("FAL_KEY")
-        if not self.elevenlabs_api_key:
+        if require_elevenlabs and not self.elevenlabs_api_key:
             missing.append("ELEVENLABS_API_KEY")
         return missing

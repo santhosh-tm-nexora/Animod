@@ -18,7 +18,9 @@ Runs on **3 API keys** (`GEMINI_API_KEY`, `ELEVENLABS_API_KEY`, `FAL_KEY`) plus 
 | **3D Camera Orbits & Reveals** | **H3 Max** (`minimax/h3-max/camera-controls`) | `CAMERA_CUTAWAY`: 5–15s @ `768P` using explicit `free_camera_preset` or `camera_trajectory` (~$0.08/s) |
 | **Character / Physical Action** | **Kling 2.6 Pro** (`fal-ai/kling-video/v2.6/pro/image-to-video`) | `CHARACTER_ACTION`: 5s ($0.35) or 10s ($0.70) silent (`generate_audio=false`, `$0.07/s`) |
 | **Supporting Motion** | **LTX-2.3 22B** (`fal-ai/ltx-2.3-22b/image-to-video`) | `SECONDARY_MOTION`: `720×1280`, `121` frames @ `25` fps (`4.84s`, pixel-billed via `LTX_VIDEO_CONFIG`) |
-| **Assembly, Overlays & Export** | **Local FFmpeg + Pillow** (`src/renderer.py`) | `STATIC_25D` holds/pans, timed SVG/PNG callouts, `.ass` word captions, SFX + ducked music ($0) |
+| **Clone Keyframes** | **Nano Banana** (`NANO_BANANA_MODEL`, default `gemini-2.5-flash-image`) | `clone` mode: re-renders source frames with canonical character anchor (~$0.039 / image) |
+| **Clone Video** | **Veo Fast** (`VEO_MODEL`, default `veo-3.1-fast-generate-001`) | `clone` mode: First+Last Frame or Start-Only I2V (`4/6/8s`, ~$0.08/s) |
+| **Assembly, Overlays & Export** | **Local FFmpeg + Pillow** (`src/renderer.py` / `src/cloner.py`) | `STATIC_25D` holds/pans, timed SVG/PNG callouts, `.ass` word captions, SFX + ducked music ($0) |
 
 ---
 
@@ -96,9 +98,11 @@ animod/
 │   ├── keyframes.py           # FLUX 3 / Gemini Edit start frames + Continuity QA
 │   ├── free_visuals.py        # Optional --free-visuals local/free frame preparation
 │   ├── video_router.py        # Preflight + H3 Max / Kling / LTX-2.3 routing + 5-frame QA
+│   ├── veo_client.py          # Google Veo REST client (predictLongRunning + CostLedger)
+│   ├── cloner.py              # Video cloning pipeline (segmentation, Nano Banana, Veo, trim/retime)
 │   └── renderer.py            # FFmpeg assembly, timed overlays, captions, SFX/music, export
 ├── runs/                      # Per-run drafts, plans, audio, clips, ledger, final_short.mp4
-└── main.py                    # CLI: phase0-test, run, reconcile, report
+└── main.py                    # CLI: phase0-test, run, clone, reconcile, report
 ```
 
 ---
@@ -115,4 +119,8 @@ python main.py phase0-test --topic "Your topic" --run-id <run_id> --dry-run
 # 3. Run full 3-model pilot or story-driven Short (stops at final_short.mp4 for review)
 python main.py phase0-test --topic "Your topic" --run-id <run_id>
 python main.py run --topic "Your topic" --facts-file facts.txt --plan-only
+
+# 4. Clone an existing video with Nano Banana + Veo Fast (preview cost first)
+python main.py clone --input path\to\original.mp4 --dry-run
+python main.py clone --input path\to\original.mp4 --side-by-side
 ```

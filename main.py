@@ -10,6 +10,16 @@ from datetime import datetime
 from pathlib import Path
 
 from src.audio import generate_audio_and_finalize_beats
+from src.cloner import (
+    analyze_shots_with_gemini,
+    assemble_cloned_video,
+    dry_run_clone_cost,
+    generate_clone_keyframes,
+    generate_clone_videos,
+    ingest_and_segment_video,
+    pilot_manifest_to_run_manifest,
+    plan_pilot_clone,
+)
 from src.config import RUNS_DIR, Settings
 from src.fal_queue import FalQueueClient
 from src.free_visuals import prepare_free_visuals
@@ -18,6 +28,7 @@ from src.keyframes import generate_and_qa_keyframes
 from src.ledger import CostLedger
 from src.planner import generate_draft_plan
 from src.renderer import render_final_short
+from src.veo_client import VeoClient
 from src.video_router import dry_run_video_routes, probe_video, route_and_generate_videos, validate_and_price_plan
 
 
@@ -173,6 +184,157 @@ def _execute_pipeline(
     _print_report(run_dir, ledger, summary)
 
 
+def _execute_clone_pipeline(
+    *,
+    source_video: Path,
+    run_id: str,
+    backend: str,
+    style_key: str,
+    scene_threshold: float,
+    dry_run: bool,
+    side_by_side: bool,
+    keep_audio: bool,
+    pilot: bool = False,
+    plan_only: bool = False,
+) -> None:
+    if "manuoutput18mb.mp4" in str(source_video).lower():
+        sys.exit("ERROR: Forbidden reference video: manuoutput18mb.mp4 must NEVER be read or used in Clone Mode.")
+    if backend != "vertex":
+        sys.exit(
+            f"ERROR: Clone Mode routes ONLY through Vertex AI (got backend='{backend}'). "
+            "fal, Kling, H3 Max, and LTX are disabled for Clone Mode."
+        )
+    if not source_video.exists():
+        sys.exit(f"ERROR: Source video not found: {source_video}")
+
+    run_dir = RUNS_DIR / run_id
+    pilot_manifest_path = run_dir / "pilot_manifest.json"
+    pilot_manifest: dict | None = None
+    if pilot:
+        if pilot_manifest_path.exists():
+            print(f"[Clone Pilot] Loading existing reviewed manifest -> {pilot_manifest_path}")
+            pilot_manifest = json.loads(pilot_manifest_path.read_text(encoding="utf-8"))
+        else:
+            print(f"[Clone Pilot] Probing & extracting reference PNGs from {source_video} -> {run_dir}")
+            pilot_manifest = plan_pilot_clone(
+                source_video=source_video,
+                run_dir=run_dir,
+                style_key=style_key,
+            )
+
+    if plan_only:
+        if pilot and pilot_manifest is not None:
+            src = pilot_manifest["source_video"]
+            val = pilot_manifest["source_edit"]["validation"]
+            gp = pilot_manifest["generation_plan"]
+            cs = gp["cost_summary_usd"]
+            print(
+                f"Source: {src['width']}x{src['height']} | timebase={src['timebase']} | "
+                f"frames={src['total_frames']} | duration={src['duration_sec']:.3f}s"
+            )
+            print(
+                f"source_edit: {val['segment_count']} contiguous segments validated "
+                f"(gaps={len(val['gaps'])}, overlaps={len(val['overlaps'])})"
+            )
+            for take in gp["takes"]:
+                ce = take["cost_estimate_usd"]
+                print(
+                    f"  {take['test_id']} ({take['label']}): ref={take['ref_window_sec']}s, "
+                    f"frames=[{take['retained_frame_range'][0]}, {take['retained_frame_range'][1]}), "
+                    f"veo={ce['veo_duration_sec']}s (${ce['veo_usd']:.2f}), "
+                    f"stills={ce['nano_banana_stills_count']} (${ce['nano_banana_1k_output_usd']:.3f} + input), "
+                    f"retime={take['retime_ratio']:.2f}x"
+                )
+            print(
+                f"Estimated total: ${cs['total_est_usd']:.4f} "
+                f"(Veo {cs['total_veo_duration_sec']}s=${cs['veo_subtotal_usd']:.2f} + "
+                f"Nano Banana 3 stills=${cs['nano_banana_stills_subtotal_usd']:.3f} + input; "
+                f"cap=${cs['cap_usd']:.2f})"
+            )
+            print(f"Paid calls executed: {pilot_manifest['paid_calls_executed']}")
+            print(f"Pilot manifest saved: {pilot_manifest_path}")
+            return
+
+        print(f"[Clone --plan-only] Probing & segmenting {source_video} (zero paid calls) -> {run_dir}")
+        manifest = ingest_and_segment_video(
+            source_video=source_video, run_dir=run_dir, scene_threshold=scene_threshold
+        )
+        print(f"Detected {len(manifest['shots'])} shot(s) -> {run_dir / 'clone_manifest.json'}")
+        return
+
+    from src.vertex_client import VertexClient
+
+    settings = Settings()
+    missing = settings.validate_keys(require_gemini=True, require_fal=False, require_elevenlabs=False)
+    if missing:
+        sys.exit(f"ERROR: Missing required API keys in .env: {', '.join(missing)}")
+
+    ledger = CostLedger(run_dir, max_run_cost_usd=settings.max_google_run_cost_usd)
+    gemini = GeminiFlashClient(settings, ledger)
+    vertex_client = VertexClient(settings, ledger)
+    veo = VeoClient(settings, ledger, use_vertex=True)
+
+    resumed = vertex_client.resume_submitted()
+    if resumed:
+        print(f"Resumed {len(resumed)} pending Vertex Veo job(s): {resumed}")
+
+    if pilot and pilot_manifest is not None:
+        print(f"[Clone Pilot 1-2] Building 3-shot execution manifest (T3, T5, T8) from {pilot_manifest_path}")
+        manifest = pilot_manifest_to_run_manifest(
+            pilot_manifest, run_dir=run_dir, style_key=style_key
+        )
+        print(f"Scoped pilot to {len(manifest['shots'])} shot(s): {[s['test_id'] for s in manifest['shots']]}")
+    else:
+        print(f"[Clone 1] Ingesting & segmenting {source_video} -> {run_dir}")
+        manifest = ingest_and_segment_video(
+            source_video=source_video, run_dir=run_dir, scene_threshold=scene_threshold
+        )
+        print(f"Detected {len(manifest['shots'])} shot(s) ({manifest['width']}x{manifest['height']}, {manifest['duration_sec']:.2f}s)")
+
+        print("[Clone 2] Analyzing World Bible & per-shot motion with Gemini Vision...")
+        manifest = analyze_shots_with_gemini(
+            manifest=manifest, style_key=style_key, gemini=gemini, run_dir=run_dir
+        )
+
+    est = dry_run_clone_cost(manifest, settings)
+    if dry_run:
+        return
+    if ledger.committed_usd() + est["total_est_usd"] > settings.max_google_run_cost_usd:
+        sys.exit(
+            f"ABORTED: Estimated clone cost (${est['total_est_usd']:.2f}) exceeds "
+            f"MAX_GOOGLE_RUN_COST_USD (${settings.max_google_run_cost_usd:.2f})."
+        )
+
+    print("[Clone 3] Generating canonical character anchor & Nano Banana 3 keyframes (Vertex AI global)...")
+    manifest = generate_clone_keyframes(
+        manifest=manifest,
+        backend="vertex",
+        settings=settings,
+        gemini=gemini,
+        run_dir=run_dir,
+        vertex_client=vertex_client,
+    )
+
+    print("[Clone 4] Generating Veo 3.1 Fast shot videos & 5-frame comparison QA (Vertex AI us-central1)...")
+    manifest = generate_clone_videos(
+        manifest=manifest,
+        backend="vertex",
+        settings=settings,
+        gemini=gemini,
+        veo=veo,
+        run_dir=run_dir,
+    )
+
+    print("[Clone 5] Retiming shots, concatenating, and muxing audio...")
+    out = assemble_cloned_video(
+        manifest=manifest, run_dir=run_dir, side_by_side=side_by_side, keep_audio=keep_audio
+    )
+    print(f"\nCloned MP4      : {out['cloned_mp4']}")
+    if "comparison_mp4" in out:
+        print(f"Comparison MP4  : {out['comparison_mp4']}")
+    _print_report(run_dir, ledger)
+
+
 def _print_report(run_dir: Path, ledger: CostLedger, summary: dict | None = None) -> None:
     print("\n=== PER-REQUEST COST LEDGER ===")
     for row in ledger.summary_rows():
@@ -224,6 +386,23 @@ def main() -> None:
     p_rep = sub.add_parser("report", help="Print cost ledger and run summary")
     p_rep.add_argument("--run-id", required=True)
 
+    p_clone = sub.add_parser("clone", help="Clone an existing video using Vertex AI Nano Banana 3 + Veo 3.1 Fast")
+    p_clone.add_argument("--input", required=True, help="Path to source MP4 video to clone")
+    p_clone.add_argument("--run-id", default="", help="Optional existing run_id to resume")
+    p_clone.add_argument(
+        "--backend",
+        choices=["vertex"],
+        default="vertex",
+        help="Clone Mode routes ONLY through Vertex AI ('vertex')",
+    )
+    p_clone.add_argument("--style", default="clone_photoreal", help="Target style key (e.g. clone_photoreal, semi_realistic_cgi)")
+    p_clone.add_argument("--scene-threshold", type=float, default=0.30, help="FFmpeg scene cut threshold (0.15-0.50)")
+    p_clone.add_argument("--pilot", action="store_true", help="Scope Clone Mode to the 3-shot tornado pilot (T3, T5, T8)")
+    p_clone.add_argument("--plan-only", action="store_true", help="Zero-spend local planning: probe source, extract exact reference PNGs, and build manifest")
+    p_clone.add_argument("--dry-run", action="store_true", help="Segment and analyze shots, then print Nano Banana 3 + Veo 3.1 Fast cost estimate")
+    p_clone.add_argument("--side-by-side", action="store_true", help="Also render ORIGINAL | AI CLONE side-by-side comparison MP4")
+    p_clone.add_argument("--no-audio", action="store_true", help="Do not mux source audio into cloned output")
+
     args = parser.parse_args()
     settings = Settings()
 
@@ -238,18 +417,67 @@ def main() -> None:
             dry_run=args.dry_run, duration=dur, facts_file=args.facts_file,
         )
     elif args.cmd == "reconcile":
+        from src.vertex_client import VertexClient, is_google_provider
+
         run_dir = RUNS_DIR / args.run_id
         ledger = CostLedger(run_dir, max_run_cost_usd=settings.max_run_cost_usd)
-        fal = FalQueueClient(settings, ledger)
-        resumed = fal.resume_submitted()
-        out = fal.reconcile_unknown(action=args.action, job_id=args.job_id, entry_id=args.entry_id)
-        print(json.dumps({"resumed_submitted": resumed, "unknown_reconcile": out}, indent=2))
+        pending = ledger.get_pending_submitted()
+        unknowns = ledger.get_unknown_entries()
+        has_vertex = any(is_google_provider(e.provider) for e in pending + unknowns)
+        has_fal = any(not is_google_provider(e.provider) for e in pending + unknowns)
+
+        vertex_resumed: list[str] = []
+        vertex_out: list[dict] = []
+        if has_vertex:
+            vclient = VertexClient(settings, ledger)
+            vertex_resumed = vclient.resume_submitted()
+            vertex_out = vclient.reconcile_unknown(
+                action=args.action, job_id=args.job_id, entry_id=args.entry_id
+            )
+
+        fal_resumed: list[str] = []
+        fal_out: list[dict] = []
+        if has_fal:
+            fal_pending_or_polling = any(not is_google_provider(e.provider) for e in pending) or (
+                args.action == "attach-job-id"
+                and any(not is_google_provider(e.provider) for e in unknowns)
+            )
+            if fal_pending_or_polling and not settings.fal_key:
+                sys.exit("ERROR: FAL_KEY is required in .env to poll/reconcile fal.ai jobs.")
+            fal = FalQueueClient(settings, ledger)
+            fal_resumed = fal.resume_submitted() if any(not is_google_provider(e.provider) for e in pending) else []
+            fal_out = fal.reconcile_unknown(action=args.action, job_id=args.job_id, entry_id=args.entry_id)
+
+        print(
+            json.dumps(
+                {
+                    "vertex_resumed_submitted": vertex_resumed,
+                    "vertex_unknown_reconcile": vertex_out,
+                    "fal_resumed_submitted": fal_resumed,
+                    "fal_unknown_reconcile": fal_out,
+                },
+                indent=2,
+            )
+        )
     elif args.cmd == "report":
         run_dir = RUNS_DIR / args.run_id
         ledger = CostLedger(run_dir, max_run_cost_usd=settings.max_run_cost_usd)
         summary_path = run_dir / "run_summary.json"
         summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else None
         _print_report(run_dir, ledger, summary)
+    elif args.cmd == "clone":
+        _execute_clone_pipeline(
+            source_video=Path(args.input),
+            run_id=args.run_id or _new_run_id("clone_pilot" if args.pilot else "clone"),
+            backend=args.backend or "vertex",
+            style_key=args.style,
+            scene_threshold=args.scene_threshold,
+            dry_run=args.dry_run,
+            side_by_side=args.side_by_side,
+            keep_audio=not args.no_audio,
+            pilot=args.pilot,
+            plan_only=args.plan_only,
+        )
 
 
 if __name__ == "__main__":

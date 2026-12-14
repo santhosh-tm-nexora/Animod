@@ -111,3 +111,97 @@ class GeminiFlashClient:
             output_meta={"parsed": parsed, "usage": usage},
         )
         return parsed
+
+    def generate_image(
+        self,
+        *,
+        step_key: str,
+        stage: str,
+        prompt: str,
+        out_path: Path,
+        image_paths: list[Path] | None = None,
+        aspect_ratio: str = "9:16",
+        model_id: str | None = None,
+    ) -> Path:
+        """Call Nano Banana (Gemini native image generation/editing) and save PNG to out_path."""
+        model = model_id or self.settings.nano_banana_model
+        parts: list[dict[str, Any]] = [{"text": prompt}]
+        for img_path in image_paths or []:
+            parts.append(_image_part(img_path))
+
+        payload = {
+            "contents": [{"parts": parts}],
+            "generationConfig": {
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {"aspectRatio": aspect_ratio},
+            },
+        }
+        p_hash = hash_payload(
+            {
+                "model": model,
+                "prompt": prompt,
+                "aspect_ratio": aspect_ratio,
+                "images": [str(p) for p in (image_paths or [])],
+            }
+        )
+        entry = self.ledger.reserve(
+            step_key=step_key,
+            stage=stage,
+            provider="gemini_nano_banana",
+            model_id=model,
+            payload_hash=p_hash,
+            estimated_usd=self.settings.cost_nano_banana_image,
+        )
+        if entry.status == "COMPLETED" and out_path.exists():
+            return out_path
+
+        url = f"{GEMINI_API_BASE}/{model}:generateContent"
+        try:
+            resp = None
+            for attempt in range(3):
+                resp = requests.post(
+                    url,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-goog-api-key": self.settings.gemini_api_key,
+                    },
+                    json=payload,
+                    timeout=(30, 600),
+                )
+                if resp.status_code in (429, 503) and attempt < 2:
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                break
+            assert resp is not None
+            if 400 <= resp.status_code < 500:
+                self.ledger.release(entry, f"HTTP {resp.status_code}: {resp.text[:300]}")
+                resp.raise_for_status()
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            self.ledger.mark_unknown(entry, f"Nano Banana request error: {exc}")
+            raise
+
+        data = resp.json()
+        img_b64 = None
+        for cand in data.get("candidates", []):
+            for part in cand.get("content", {}).get("parts", []):
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline and inline.get("data"):
+                    img_b64 = inline["data"]
+                    break
+            if img_b64:
+                break
+
+        if not img_b64:
+            self.ledger.release(entry, f"Nano Banana returned no image: {json.dumps(data)[:300]}")
+            raise RuntimeError(f"Nano Banana returned no image for {step_key}")
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(base64.b64decode(img_b64))
+        self.ledger.commit(
+            entry,
+            actual_usd=self.settings.cost_nano_banana_image,
+            billed_units="1 image",
+            output_meta={"out_path": str(out_path)},
+        )
+        return out_path

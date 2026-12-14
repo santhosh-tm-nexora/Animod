@@ -1,0 +1,855 @@
+"""Google Cloud Vertex AI client using local Application Default Credentials (ADC).
+
+Supports:
+- Nano Banana 3 (`gemini-nano-banana-3`) on the `global` Vertex AI endpoint.
+- Veo 3.1 Fast (`veo-3.1-fast-generate-001`) on the `us-central1` Vertex AI endpoint.
+- Zero-spend `check_vertex_access()` helper for ADC, project ID, and endpoint/model checks.
+- CostLedger integration with pre-call reservation, operation-ID persistence, resume polling,
+  UNKNOWN reconciliation, and a $6.00 USD full-run Google spend cap (ElevenLabs tracked separately).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import mimetypes
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import requests
+
+from src.config import Settings
+from src.ledger import (
+    BudgetExceededError,
+    CostLedger,
+    LedgerEntry,
+    ReconciliationRequiredError,
+    hash_payload,
+)
+
+VERTEX_GLOBAL_HOST = "https://aiplatform.googleapis.com/v1"
+VERTEX_REGIONAL_HOST_TEMPLATE = "https://{location}-aiplatform.googleapis.com/v1"
+
+NANO_BANANA_3_MODEL = "gemini-nano-banana-3"
+NANO_BANANA_2_1_MODEL = "gemini-nano-banana-2.1"
+VEO_3_1_FAST_MODEL = "veo-3.1-fast-generate-001"
+
+VALID_VEO_DURATIONS = (4, 6, 8)
+REQUIRED_VEO_RESOLUTION = "720p"
+REQUIRED_VEO_ASPECT_RATIO = "9:16"
+
+
+class VertexAuthError(RuntimeError):
+    """Raised when local Application Default Credentials (ADC) or project ID are missing/invalid."""
+
+
+class ModelUnavailableError(RuntimeError):
+    """Raised when a required Vertex AI model (e.g. gemini-nano-banana-3) is unavailable."""
+
+
+def vertex_base_url(location: str) -> str:
+    loc = (location or "global").strip()
+    if loc == "global":
+        return VERTEX_GLOBAL_HOST
+    return VERTEX_REGIONAL_HOST_TEMPLATE.format(location=loc)
+
+
+def vertex_model_url(project_id: str, location: str, model_id: str, action: str = "") -> str:
+    base = vertex_base_url(location)
+    url = f"{base}/projects/{project_id}/locations/{location}/publishers/google/models/{model_id}"
+    return f"{url}:{action}" if action else url
+
+
+def vertex_publisher_model_url(location: str, model_id: str) -> str:
+    return f"{vertex_base_url(location)}/publishers/google/models/{model_id}"
+
+
+def is_google_provider(provider: str) -> bool:
+    """Return True for Google/Vertex providers; excludes ElevenLabs and fal.ai."""
+    p = (provider or "").lower()
+    return p.startswith("vertex") or p.startswith("gemini")
+
+
+def google_exposure_usd(ledger: CostLedger) -> float:
+    """Total committed + reserved/submitted/unknown USD across Google providers only."""
+    committed = sum(
+        e.actual_usd for e in ledger.entries if is_google_provider(e.provider) and e.status == "COMPLETED"
+    )
+    pending = sum(
+        e.estimated_usd
+        for e in ledger.entries
+        if is_google_provider(e.provider) and e.status in {"RESERVED", "SUBMITTED", "UNKNOWN"}
+    )
+    return committed + pending
+
+
+def enforce_google_cap(
+    ledger: CostLedger,
+    settings: Settings,
+    *,
+    step_key: str,
+    estimated_usd: float,
+) -> None:
+    """Enforce the full-run Google USD cap ($6.00 default), tracking ElevenLabs separately."""
+    existing = ledger.find_by_step_key(step_key)
+    if existing is not None:
+        return
+    projected = google_exposure_usd(ledger) + estimated_usd
+    if projected > settings.max_google_run_cost_usd + 1e-9:
+        raise BudgetExceededError(
+            f"Projected Google spend ${projected:.4f} exceeds MAX_GOOGLE_RUN_COST_USD="
+            f"${settings.max_google_run_cost_usd:.2f} (attempting step='{step_key}', est=${estimated_usd:.4f}; "
+            "ElevenLabs tracked separately)."
+        )
+
+
+def snap_veo_duration(duration_sec: float, model_id: str = VEO_3_1_FAST_MODEL) -> int:
+    """Snap shot duration to the smallest valid Veo duration (4/6/8s for Veo 3.x, 5-8s for Veo 2)."""
+    if "veo-2" in model_id:
+        return max(5, min(8, int(round(duration_sec))))
+    if duration_sec <= 4.0:
+        return 4
+    if duration_sec <= 6.0:
+        return 6
+    return 8
+
+
+def validate_veo_payload(payload: dict[str, Any]) -> None:
+    """Validate the actual Veo request payload before reservation or submission."""
+    instances = payload.get("instances")
+    if not isinstance(instances, list) or not instances:
+        raise ValueError("Veo payload must contain a non-empty 'instances' list.")
+    first = instances[0]
+    if not isinstance(first, dict) or not first.get("prompt") or not isinstance(first.get("image"), dict):
+        raise ValueError("Veo payload instance[0] must include 'prompt' and 'image'.")
+
+    params = payload.get("parameters")
+    if not isinstance(params, dict):
+        raise ValueError("Veo payload must contain a 'parameters' dict.")
+
+    resolution = params.get("resolution")
+    if resolution != REQUIRED_VEO_RESOLUTION:
+        raise ValueError(
+            f"Veo payload parameters.resolution must be '{REQUIRED_VEO_RESOLUTION}', got {resolution!r}."
+        )
+
+    aspect_ratio = params.get("aspectRatio")
+    if aspect_ratio != REQUIRED_VEO_ASPECT_RATIO:
+        raise ValueError(
+            f"Veo payload parameters.aspectRatio must be '{REQUIRED_VEO_ASPECT_RATIO}', got {aspect_ratio!r}."
+        )
+
+    duration = params.get("durationSeconds")
+    if isinstance(duration, bool) or not isinstance(duration, int) or duration not in VALID_VEO_DURATIONS:
+        raise ValueError(
+            f"Veo payload parameters.durationSeconds must be one of {VALID_VEO_DURATIONS}, got {duration!r}."
+        )
+
+    if params.get("generateAudio") is not False:
+        raise ValueError(
+            f"Veo payload parameters.generateAudio must be explicitly False, got {params.get('generateAudio')!r}."
+        )
+
+
+def _encode_image_b64(path: Path) -> tuple[str, str]:
+    mime, _ = mimetypes.guess_type(str(path))
+    return (mime or "image/png"), base64.b64encode(path.read_bytes()).decode("ascii")
+
+
+def _encode_veo_image_obj(path: Path) -> dict[str, str]:
+    mime, b64 = _encode_image_b64(path)
+    return {"bytesBase64Encoded": b64, "mimeType": mime}
+
+
+def _encode_gemini_image_part(path: Path) -> dict[str, Any]:
+    mime, b64 = _encode_image_b64(path)
+    return {"inlineData": {"mimeType": mime, "data": b64}}
+
+
+def get_vertex_credentials(settings: Settings | None = None) -> tuple[str, str, str]:
+    """Resolve local ADC access token and GCP project ID without persisting credentials.
+
+    Returns:
+        (access_token, project_id, auth_method)
+    """
+    cfg = settings or Settings()
+    configured_project = (
+        cfg.vertex_project_id
+        or os.getenv("VERTEX_PROJECT_ID", "")
+        or os.getenv("GOOGLE_CLOUD_PROJECT", "")
+        or os.getenv("GCP_PROJECT", "")
+        or os.getenv("GCLOUD_PROJECT", "")
+    ).strip()
+
+    # Primary: google-auth ADC
+    try:
+        import google.auth
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+
+        creds, adc_project = google.auth.default(
+            scopes=["https://www.googleapis.com/auth/cloud-platform"]
+        )
+        if not creds.valid or not creds.token:
+            creds.refresh(GoogleAuthRequest())
+        token = getattr(creds, "token", None)
+        project_id = configured_project or (adc_project or "").strip()
+        if not token:
+            raise VertexAuthError("ADC credentials did not yield an access token.")
+        if not project_id:
+            raise VertexAuthError(
+                "No GCP project ID found. Set VERTEX_PROJECT_ID or GOOGLE_CLOUD_PROJECT, "
+                "or run `gcloud config set project <PROJECT_ID>`."
+            )
+        return token, project_id, "google-auth-adc"
+    except ImportError:
+        pass
+    except Exception as exc:
+        raise VertexAuthError(
+            f"Application Default Credentials (ADC) failed: {exc}. "
+            "Run `gcloud auth application-default login` or set GOOGLE_APPLICATION_CREDENTIALS locally."
+        ) from exc
+
+    # Fallback: gcloud CLI ADC if google-auth is not installed
+    try:
+        tok_proc = subprocess.run(
+            ["gcloud", "auth", "application-default", "print-access-token"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        token = tok_proc.stdout.strip()
+        if tok_proc.returncode != 0 or not token:
+            err = (tok_proc.stderr or tok_proc.stdout or "").strip()
+            raise VertexAuthError(
+                f"Local ADC not available ({err or 'gcloud ADC failed'}). "
+                "Run `gcloud auth application-default login` and `pip install google-auth`."
+            )
+        project_id = configured_project
+        if not project_id:
+            proj_proc = subprocess.run(
+                ["gcloud", "config", "get-value", "project"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            val = proj_proc.stdout.strip()
+            if val and val != "(unset)":
+                project_id = val
+        if not project_id:
+            raise VertexAuthError(
+                "No GCP project ID found. Set VERTEX_PROJECT_ID or GOOGLE_CLOUD_PROJECT, "
+                "or run `gcloud config set project <PROJECT_ID>`."
+            )
+        return token, project_id, "gcloud-cli-adc"
+    except FileNotFoundError as exc:
+        raise VertexAuthError(
+            "Neither `google-auth` nor `gcloud` CLI is available for ADC. "
+            "Install `google-auth` (`pip install google-auth`) and run `gcloud auth application-default login`."
+        ) from exc
+
+
+def _probe_model_get(
+    *,
+    token: str,
+    project_id: str,
+    location: str,
+    model_id: str,
+    timeout_sec: int = 15,
+) -> dict[str, Any]:
+    """Zero-spend GET check for Vertex AI publisher model availability."""
+    headers = {"Authorization": f"Bearer {token}"}
+    urls = [
+        vertex_model_url(project_id, location, model_id),
+        vertex_publisher_model_url(location, model_id),
+    ]
+    last_status = 0
+    last_detail = ""
+    for url in urls:
+        try:
+            resp = requests.get(url, headers=headers, timeout=timeout_sec)
+        except requests.RequestException as exc:
+            last_detail = str(exc)
+            continue
+        last_status = resp.status_code
+        if resp.status_code == 200:
+            data = resp.json()
+            return {
+                "model": model_id,
+                "location": location,
+                "available": True,
+                "http_status": 200,
+                "checked_url": url,
+                "resource_name": data.get("name", ""),
+            }
+        last_detail = resp.text[:240]
+        if resp.status_code in (401, 403):
+            break
+    return {
+        "model": model_id,
+        "location": location,
+        "available": False,
+        "http_status": last_status,
+        "checked_url": urls[-1],
+        "error": last_detail,
+    }
+
+
+def check_vertex_access(
+    settings: Settings | None = None,
+    *,
+    check_models: bool = True,
+    timeout_sec: int = 15,
+) -> dict[str, Any]:
+    """Zero-spend check of local ADC credentials, project ID, and Vertex endpoint/model availability.
+
+    Performs GET metadata requests only and never submits any paid generation job.
+    """
+    cfg = settings or Settings()
+    result: dict[str, Any] = {
+        "ok": False,
+        "zero_spend": True,
+        "project_id": "",
+        "auth_method": "",
+        "endpoints": {},
+        "models": {},
+        "errors": [],
+    }
+
+    try:
+        token, project_id, auth_method = get_vertex_credentials(cfg)
+    except VertexAuthError as exc:
+        result["errors"].append(str(exc))
+        return result
+
+    result["project_id"] = project_id
+    result["auth_method"] = auth_method
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Verify regional us-central1 Vertex AI endpoint reachability & IAM (GET location)
+    veo_loc = cfg.vertex_veo_location
+    loc_url = f"{vertex_base_url(veo_loc)}/projects/{project_id}/locations/{veo_loc}"
+    try:
+        loc_resp = requests.get(loc_url, headers=headers, timeout=timeout_sec)
+        result["endpoints"][veo_loc] = {
+            "reachable": loc_resp.status_code == 200,
+            "http_status": loc_resp.status_code,
+            "url": loc_url,
+        }
+        if loc_resp.status_code != 200:
+            result["errors"].append(
+                f"Vertex endpoint {veo_loc} returned HTTP {loc_resp.status_code}: {loc_resp.text[:200]}"
+            )
+    except requests.RequestException as exc:
+        result["endpoints"][veo_loc] = {"reachable": False, "error": str(exc), "url": loc_url}
+        result["errors"].append(f"Vertex endpoint {veo_loc} request failed: {exc}")
+
+    # Verify global Vertex AI endpoint reachability
+    global_loc = cfg.vertex_global_location
+    global_url = f"{vertex_base_url(global_loc)}/projects/{project_id}/locations/{global_loc}"
+    try:
+        g_resp = requests.get(global_url, headers=headers, timeout=timeout_sec)
+        # Note: global location resource may return 200 or 404 on some APIs while publisher models work.
+        result["endpoints"][global_loc] = {
+            "reachable": g_resp.status_code in (200, 404),
+            "http_status": g_resp.status_code,
+            "url": global_url,
+        }
+        if g_resp.status_code in (401, 403):
+            result["errors"].append(
+                f"Vertex global endpoint auth/IAM error HTTP {g_resp.status_code}: {g_resp.text[:200]}"
+            )
+    except requests.RequestException as exc:
+        result["endpoints"][global_loc] = {"reachable": False, "error": str(exc), "url": global_url}
+        result["errors"].append(f"Vertex endpoint {global_loc} request failed: {exc}")
+
+    if check_models:
+        nano_info = _probe_model_get(
+            token=token,
+            project_id=project_id,
+            location=cfg.vertex_global_location,
+            model_id=cfg.vertex_nano_banana_model,
+            timeout_sec=timeout_sec,
+        )
+        result["models"]["nano_banana_3"] = nano_info
+        if not nano_info["available"]:
+            result["errors"].append(
+                f"Model '{cfg.vertex_nano_banana_model}' is unavailable on Vertex '{cfg.vertex_global_location}' "
+                f"(HTTP {nano_info.get('http_status')}). Stop and report; fallback "
+                f"'{cfg.vertex_nano_banana_fallback_model}' requires explicit user approval."
+            )
+
+        veo_info = _probe_model_get(
+            token=token,
+            project_id=project_id,
+            location=cfg.vertex_veo_location,
+            model_id=cfg.vertex_veo_model,
+            timeout_sec=timeout_sec,
+        )
+        result["models"]["veo_3_1_fast"] = veo_info
+        if not veo_info["available"]:
+            result["errors"].append(
+                f"Model '{cfg.vertex_veo_model}' is unavailable on Vertex '{cfg.vertex_veo_location}' "
+                f"(HTTP {veo_info.get('http_status')})."
+            )
+
+    result["ok"] = len(result["errors"]) == 0
+    return result
+
+
+class VertexClient:
+    """Vertex AI client for Nano Banana 3 (global) and Veo 3.1 Fast (us-central1) with CostLedger."""
+
+    def __init__(self, settings: Settings, ledger: CostLedger) -> None:
+        self.settings = settings
+        self.ledger = ledger
+
+    def _auth_headers(self) -> tuple[dict[str, str], str]:
+        token, project_id, _ = get_vertex_credentials(self.settings)
+        return {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }, project_id
+
+    def generate_image(
+        self,
+        *,
+        step_key: str,
+        stage: str,
+        prompt: str,
+        out_path: Path,
+        image_paths: list[Path] | None = None,
+        aspect_ratio: str = "9:16",
+        model_id: str | None = None,
+    ) -> Path:
+        """Generate/edit an image using Nano Banana 3 on Vertex AI `global` endpoint."""
+        model = model_id or self.settings.vertex_nano_banana_model
+        if model == NANO_BANANA_2_1_MODEL and not self.settings.allow_nano_banana_fallback:
+            raise ModelUnavailableError(
+                f"Fallback model '{NANO_BANANA_2_1_MODEL}' is blocked until explicitly approved by the user "
+                "(set ALLOW_NANO_BANANA_FALLBACK=true after user approval)."
+            )
+
+        refs = image_paths or []
+        parts: list[dict[str, Any]] = [{"text": prompt}]
+        for img_path in refs:
+            parts.append(_encode_gemini_image_part(img_path))
+
+        payload = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {"aspectRatio": aspect_ratio},
+            },
+        }
+        p_hash = hash_payload(
+            {
+                "provider": "vertex_nano_banana",
+                "location": self.settings.vertex_global_location,
+                "model": model,
+                "prompt": prompt,
+                "aspect_ratio": aspect_ratio,
+                "images": [str(p) for p in refs],
+            }
+        )
+        est_usd = round(
+            self.settings.cost_nano_banana_3_output
+            + len(refs) * self.settings.cost_nano_banana_image_input,
+            4,
+        )
+
+        enforce_google_cap(self.ledger, self.settings, step_key=step_key, estimated_usd=est_usd)
+        entry = self.ledger.reserve(
+            step_key=step_key,
+            stage=stage,
+            provider="vertex_nano_banana",
+            model_id=model,
+            payload_hash=p_hash,
+            estimated_usd=est_usd,
+        )
+        if entry.status == "COMPLETED" and out_path.exists():
+            return out_path
+
+        headers, project_id = self._auth_headers()
+        url = vertex_model_url(
+            project_id,
+            self.settings.vertex_global_location,
+            model,
+            action="generateContent",
+        )
+
+        try:
+            resp = None
+            for attempt in range(3):
+                resp = requests.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=(self.settings.submit_timeout_sec, 300),
+                )
+                if resp.status_code in (429, 503) and attempt < 2:
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                break
+            assert resp is not None
+
+            if resp.status_code == 404:
+                self.ledger.release(entry, f"HTTP 404 model unavailable: {resp.text[:300]}")
+                raise ModelUnavailableError(
+                    f"Model '{model}' is unavailable on Vertex AI '{self.settings.vertex_global_location}' "
+                    f"endpoint (HTTP 404). Stop and report; fallback '{NANO_BANANA_2_1_MODEL}' "
+                    "requires explicit user approval."
+                )
+            if 400 <= resp.status_code < 500:
+                self.ledger.release(entry, f"HTTP {resp.status_code}: {resp.text[:300]}")
+                resp.raise_for_status()
+            if resp.status_code >= 500:
+                self.ledger.mark_unknown(entry, f"HTTP {resp.status_code}: {resp.text[:300]}")
+                raise ReconciliationRequiredError(
+                    f"Vertex 5xx on '{step_key}'. Marked UNKNOWN (entry={entry.entry_id})."
+                )
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            self.ledger.mark_unknown(entry, f"Vertex Nano Banana request error: {exc}")
+            raise ReconciliationRequiredError(
+                f"Network/timeout error on '{step_key}'. Marked UNKNOWN (entry={entry.entry_id})."
+            ) from exc
+
+        data = resp.json()
+        img_bytes = _extract_image_bytes(data)
+        if not img_bytes:
+            self.ledger.release(entry, f"Nano Banana response missing image bytes: {str(data)[:300]}")
+            raise RuntimeError(f"Vertex Nano Banana response missing image data for {step_key}")
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(img_bytes)
+
+        usage = data.get("usageMetadata", {})
+        self.ledger.commit(
+            entry,
+            actual_usd=est_usd,
+            billed_units="1_image",
+            output_meta={"out_path": str(out_path), "usage": usage, "location": self.settings.vertex_global_location},
+        )
+        return out_path
+
+    def generate_video(
+        self,
+        *,
+        step_key: str,
+        stage: str,
+        prompt: str,
+        start_image_path: Path,
+        out_path: Path,
+        end_image_path: Path | None = None,
+        aspect_ratio: str = REQUIRED_VEO_ASPECT_RATIO,
+        duration_sec: float = 4.0,
+        model_id: str | None = None,
+    ) -> Path:
+        """Generate a silent 720p 9:16 video clip with Veo 3.1 Fast on Vertex AI `us-central1`."""
+        model = model_id or self.settings.vertex_veo_model
+        veo_dur = snap_veo_duration(duration_sec, model)
+
+        instance: dict[str, Any] = {
+            "prompt": prompt,
+            "image": _encode_veo_image_obj(start_image_path),
+        }
+        if end_image_path is not None:
+            instance["lastFrame"] = _encode_veo_image_obj(end_image_path)
+
+        payload: dict[str, Any] = {
+            "instances": [instance],
+            "parameters": {
+                "aspectRatio": aspect_ratio,
+                "durationSeconds": veo_dur,
+                "resolution": REQUIRED_VEO_RESOLUTION,
+                "generateAudio": False,
+                "sampleCount": 1,
+            },
+        }
+        # Validate actual payload before reserving or calling Google
+        validate_veo_payload(payload)
+
+        p_hash = hash_payload(
+            {
+                "provider": "vertex_veo",
+                "location": self.settings.vertex_veo_location,
+                "model": model,
+                "prompt": prompt,
+                "start": str(start_image_path),
+                "end": str(end_image_path) if end_image_path else None,
+                "parameters": payload["parameters"],
+            }
+        )
+        est_usd = round(veo_dur * self.settings.cost_veo_per_sec, 4)
+
+        enforce_google_cap(self.ledger, self.settings, step_key=step_key, estimated_usd=est_usd)
+        entry = self.ledger.reserve(
+            step_key=step_key,
+            stage=stage,
+            provider="vertex_veo",
+            model_id=model,
+            payload_hash=p_hash,
+            estimated_usd=est_usd,
+        )
+        if entry.status == "COMPLETED" and out_path.exists():
+            return out_path
+
+        headers, project_id = self._auth_headers()
+        location = self.settings.vertex_veo_location
+        fetch_op_url = vertex_model_url(project_id, location, model, action="fetchPredictOperation")
+
+        if entry.status != "SUBMITTED" or not entry.provider_job_id:
+            submit_url = vertex_model_url(project_id, location, model, action="predictLongRunning")
+            try:
+                resp = requests.post(
+                    submit_url,
+                    headers=headers,
+                    json=payload,
+                    timeout=self.settings.submit_timeout_sec,
+                )
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                self.ledger.mark_unknown(entry, f"Vertex Veo submit error: {exc}")
+                raise ReconciliationRequiredError(
+                    f"Timeout/network error submitting '{step_key}' to Vertex Veo. "
+                    f"Marked UNKNOWN (entry={entry.entry_id}). Reconcile before retrying."
+                ) from exc
+
+            if 400 <= resp.status_code < 500:
+                self.ledger.release(entry, f"HTTP {resp.status_code}: {resp.text[:300]}")
+                resp.raise_for_status()
+            if resp.status_code >= 500:
+                self.ledger.mark_unknown(entry, f"HTTP {resp.status_code}: {resp.text[:300]}")
+                raise ReconciliationRequiredError(
+                    f"Vertex Veo 5xx submitting '{step_key}'. Marked UNKNOWN (entry={entry.entry_id})."
+                )
+
+            op_name = resp.json().get("name", "")
+            if not op_name:
+                self.ledger.mark_unknown(entry, f"Vertex Veo returned no operation name: {resp.text[:300]}")
+                raise ReconciliationRequiredError(
+                    f"Vertex Veo returned no operation name for '{step_key}'. Marked UNKNOWN."
+                )
+            self.ledger.mark_submitted(
+                entry,
+                provider_job_id=op_name,
+                status_url=fetch_op_url,
+                response_url=str(out_path),
+            )
+
+        op_data = self._poll_operation(entry)
+        self._save_and_commit_video(entry=entry, op_data=op_data, out_path=out_path, veo_dur=veo_dur, est_usd=est_usd)
+        return out_path
+
+    def _poll_operation(self, entry: LedgerEntry) -> dict[str, Any]:
+        op_name = entry.provider_job_id
+        deadline = time.monotonic() + self.settings.poll_max_wait_sec
+
+        while True:
+            if time.monotonic() > deadline:
+                self.ledger.mark_unknown(
+                    entry,
+                    f"Vertex Veo poll timeout after {self.settings.poll_max_wait_sec}s (op={op_name})",
+                )
+                raise TimeoutError(
+                    f"Vertex Veo operation {op_name} timed out. Operation ID is persisted; rerun to resume polling."
+                )
+            time.sleep(self.settings.poll_interval_sec)
+            headers, project_id = self._auth_headers()
+            poll_url = entry.status_url or vertex_model_url(
+                project_id,
+                self.settings.vertex_veo_location,
+                entry.model_id,
+                action="fetchPredictOperation",
+            )
+            r = requests.post(
+                poll_url,
+                headers=headers,
+                json={"operationName": op_name},
+                timeout=30,
+            )
+            if r.status_code in (429, 502, 503, 504):
+                continue
+            r.raise_for_status()
+            op_data = r.json()
+            if op_data.get("done"):
+                return op_data
+
+    def _save_and_commit_video(
+        self,
+        *,
+        entry: LedgerEntry,
+        op_data: dict[str, Any],
+        out_path: Path,
+        veo_dur: int,
+        est_usd: float,
+    ) -> None:
+        if "error" in op_data:
+            err_msg = str(op_data["error"])[:300]
+            self.ledger.release(entry, f"Vertex Veo operation failed: {err_msg}")
+            raise RuntimeError(f"Vertex Veo operation failed: {err_msg}")
+
+        video_bytes, video_uri = _extract_video_payload(op_data)
+        if video_bytes is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(video_bytes)
+        elif video_uri:
+            headers, _ = self._auth_headers()
+            dl_url = _gcs_to_https(video_uri) if video_uri.startswith("gs://") else video_uri
+            dl = requests.get(dl_url, headers={"Authorization": headers["Authorization"]}, allow_redirects=True, timeout=120)
+            dl.raise_for_status()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(dl.content)
+        else:
+            self.ledger.release(entry, f"Vertex Veo response missing video data: {str(op_data)[:300]}")
+            raise RuntimeError(f"Vertex Veo response missing video data for {entry.step_key}")
+
+        self.ledger.commit(
+            entry,
+            actual_usd=est_usd,
+            billed_units=f"{veo_dur}s",
+            billed_seconds=float(veo_dur),
+            output_meta={
+                "out_path": str(out_path),
+                "operation": entry.provider_job_id,
+                "location": self.settings.vertex_veo_location,
+            },
+        )
+
+    def resume_submitted(self, out_dir: Path | None = None) -> list[str]:
+        """Resume polling for any SUBMITTED Vertex Veo operations in CostLedger."""
+        resumed: list[str] = []
+        for entry in self.ledger.get_pending_submitted():
+            if entry.provider != "vertex_veo":
+                continue
+            target_str = entry.response_url or entry.output_meta.get("out_path", "")
+            if target_str:
+                out_path = Path(target_str)
+            elif out_dir is not None:
+                out_path = out_dir / f"{entry.step_key}.mp4"
+            else:
+                out_path = self.ledger.run_dir / "clone_videos" / f"{entry.step_key}.mp4"
+            op_data = self._poll_operation(entry)
+            veo_dur = int(round(entry.billed_seconds or (entry.estimated_usd / max(self.settings.cost_veo_per_sec, 1e-6))))
+            self._save_and_commit_video(
+                entry=entry,
+                op_data=op_data,
+                out_path=out_path,
+                veo_dur=veo_dur,
+                est_usd=entry.estimated_usd,
+            )
+            resumed.append(entry.entry_id)
+        return resumed
+
+    def reconcile_unknown(
+        self,
+        action: str = "inspect",
+        job_id: str = "",
+        entry_id: str = "",
+        out_path: Path | None = None,
+    ) -> list[dict[str, Any]]:
+        """Inspect or resolve UNKNOWN Vertex entries before retrying."""
+        unknowns = [e for e in self.ledger.get_unknown_entries() if is_google_provider(e.provider)]
+        report: list[dict[str, Any]] = []
+        for entry in unknowns:
+            if entry_id and entry.entry_id != entry_id:
+                continue
+            if action == "attach-job-id" and job_id:
+                _, project_id = self._auth_headers()
+                fetch_url = vertex_model_url(
+                    project_id,
+                    self.settings.vertex_veo_location,
+                    entry.model_id,
+                    action="fetchPredictOperation",
+                )
+                target = out_path or Path(entry.response_url or (self.ledger.run_dir / "clone_videos" / f"{entry.step_key}.mp4"))
+                self.ledger.mark_submitted(
+                    entry,
+                    provider_job_id=job_id,
+                    status_url=fetch_url,
+                    response_url=str(target),
+                )
+                op_data = self._poll_operation(entry)
+                veo_dur = int(round(entry.billed_seconds or (entry.estimated_usd / max(self.settings.cost_veo_per_sec, 1e-6))))
+                self._save_and_commit_video(
+                    entry=entry,
+                    op_data=op_data,
+                    out_path=target,
+                    veo_dur=veo_dur,
+                    est_usd=entry.estimated_usd,
+                )
+                report.append({"entry_id": entry.entry_id, "resolved_as": "COMPLETED", "job_id": job_id})
+            elif action == "confirm-not-charged":
+                self.ledger.release(entry, "Confirmed with Vertex AI that timed-out submission was not charged.")
+                report.append({"entry_id": entry.entry_id, "resolved_as": "FAILED_RELEASED"})
+            else:
+                report.append(
+                    {
+                        "entry_id": entry.entry_id,
+                        "step_key": entry.step_key,
+                        "provider": entry.provider,
+                        "model_id": entry.model_id,
+                        "reserved_usd": entry.estimated_usd,
+                        "error": entry.error,
+                    }
+                )
+        return report
+
+
+def _extract_image_bytes(data: dict[str, Any]) -> bytes | None:
+    for cand in data.get("candidates", []):
+        for part in cand.get("content", {}).get("parts", []):
+            inline = part.get("inlineData") or part.get("inline_data")
+            if isinstance(inline, dict) and inline.get("data"):
+                return base64.b64decode(inline["data"])
+    return None
+
+
+def _extract_video_payload(op_data: dict[str, Any]) -> tuple[bytes | None, str | None]:
+    resp = op_data.get("response", {})
+
+    # Vertex AI Veo predictLongRunning response format: response.videos[0]
+    videos = resp.get("videos", [])
+    if isinstance(videos, list) and videos:
+        v0 = videos[0]
+        if isinstance(v0, dict):
+            if v0.get("bytesBase64Encoded"):
+                return base64.b64decode(v0["bytesBase64Encoded"]), None
+            if v0.get("gcsUri"):
+                return None, v0["gcsUri"]
+            if v0.get("uri"):
+                return None, v0["uri"]
+
+    # Alternate generateVideoResponse / generatedVideos format
+    gen_resp = resp.get("generateVideoResponse", {})
+    samples = gen_resp.get("generatedSamples", [])
+    if isinstance(samples, list) and samples:
+        vid = samples[0].get("video", {})
+        if vid.get("bytesBase64Encoded"):
+            return base64.b64decode(vid["bytesBase64Encoded"]), None
+        if vid.get("uri"):
+            return None, vid["uri"]
+
+    gen_vids = resp.get("generatedVideos", [])
+    if isinstance(gen_vids, list) and gen_vids:
+        vid = gen_vids[0].get("video", {})
+        if vid.get("bytesBase64Encoded"):
+            return base64.b64decode(vid["bytesBase64Encoded"]), None
+        if vid.get("uri"):
+            return None, vid["uri"]
+
+    return None, None
+
+
+def _gcs_to_https(gcs_uri: str) -> str:
+    without_scheme = gcs_uri[len("gs://"):]
+    bucket, _, obj = without_scheme.partition("/")
+    return f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{quote(obj, safe='')}?alt=media"
+
+
+if __name__ == "__main__":
+    print(json.dumps(check_vertex_access(), indent=2))
